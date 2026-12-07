@@ -70,7 +70,13 @@ pub fn handle_window_moved_or_resized(
         return handle_window_moved_or_resized_end(&window, state, config);
       }
 
-      return update_drag_state(&window, &frame_position, state, config);
+      return update_drag_state(
+        &window,
+        &old_frame_position,
+        &frame_position,
+        state,
+        config,
+      );
     }
 
     let old_is_maximized = window.native_properties().is_maximized;
@@ -189,7 +195,13 @@ pub fn handle_window_moved_or_resized(
       }));
 
       #[cfg(target_os = "windows")]
-      update_drag_state(&window, &frame_position, state, config)?;
+      update_drag_state(
+        &window,
+        &old_frame_position,
+        &frame_position,
+        state,
+        config,
+      )?;
 
       return Ok(());
     }
@@ -400,6 +412,14 @@ pub fn update_floating_window_position(
   Ok(())
 }
 
+/// Windows can restore a snapped window's old size before moving it.
+/// A later translation identifies the move even after that initial resize.
+fn translated(previous: &Rect, current: &Rect) -> bool {
+  previous != current
+    && previous.width() == current.width()
+    && previous.height() == current.height()
+}
+
 /// Updates the window operation based on changes in frame position.
 ///
 /// This function determines whether a window is being moved or resized and
@@ -407,6 +427,7 @@ pub fn update_floating_window_position(
 /// it's set to floating mode.
 fn update_drag_state(
   window: &WindowContainer,
+  previous: &Rect,
   frame_position: &Rect,
   state: &mut WmState,
   config: &UserConfig,
@@ -420,27 +441,20 @@ fn update_drag_state(
     return Ok(());
   }
 
-  // Determine the drag operation if not already set.
-  let is_move = if let Some(operation) = active_drag.operation {
-    matches!(operation, ActiveDragOperation::Move)
+  let is_move = active_drag.operation == Some(ActiveDragOperation::Move)
+    || translated(previous, frame_position)
+    || translated(&active_drag.initial_position, frame_position);
+  let operation = if is_move {
+    ActiveDragOperation::Move
   } else {
-    let is_move = *frame_position != active_drag.initial_position
-      && frame_position.height() == active_drag.initial_position.height()
-      && frame_position.width() == active_drag.initial_position.width();
-
-    let operation = if is_move {
-      ActiveDragOperation::Move
-    } else {
-      ActiveDragOperation::Resize
-    };
-
+    ActiveDragOperation::Resize
+  };
+  if active_drag.operation != Some(operation) {
     window.set_active_drag(Some(ActiveDrag {
       operation: Some(operation),
       ..active_drag.clone()
     }));
-
-    is_move
-  };
+  }
 
   // Transition window to be floating while it's being dragged, but only
   // after it has been moved at least 10px from its initial position. The
@@ -543,7 +557,17 @@ fn is_in_corner(window_frame: &Rect, monitor_rect: &Rect) -> bool {
 mod tests {
   use wm_platform::Rect;
 
-  use super::is_in_corner;
+  use super::{is_in_corner, translated};
+
+  #[test]
+  fn snapped_window_restores_width_before_moving() {
+    let tile = Rect::from_xy(1724, 4, 832, 1432);
+    let restored = Rect::from_xy(1724, 4, 809, 1432);
+    let moved = Rect::from_xy(1631, 39, 809, 1432);
+    assert!(!translated(&tile, &restored));
+    assert!(!translated(&restored, &restored));
+    assert!(translated(&restored, &moved));
+  }
 
   #[test]
   fn matches_corner_positions() {

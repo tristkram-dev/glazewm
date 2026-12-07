@@ -2,17 +2,17 @@ use anyhow::Context;
 use wm_common::{
   try_warn, FullscreenStateConfig, TilingDirection, WindowState,
 };
-use wm_platform::{LengthValue, Point, Rect};
+use wm_platform::{Point, Rect};
 
 use crate::{
   commands::{
     container::{move_container_within_tree, wrap_in_split_container},
-    window::{set_window_size, update_window_state},
+    window::update_window_state,
   },
   events::update_floating_window_position,
   models::{
-    DirectionContainer, NonTilingWindow, SplitContainer, TilingContainer,
-    WindowContainer,
+    DirectionContainer, InsertionTarget, NonTilingWindow, SplitContainer,
+    TilingContainer, WindowContainer, Workspace,
   },
   traits::{
     CommonGetters, PositionGetters, TilingDirectionGetters, WindowGetters,
@@ -56,46 +56,37 @@ pub fn handle_window_moved_or_resized_end(
           .context("No workspace.")?,
       )?;
 
-      if is_maximized || should_fullscreen {
-        let fullscreen_state = if let WindowState::Fullscreen(
-          fullscreen_state,
-        ) = window.state()
-        {
-          fullscreen_state
-        } else {
-          config
-            .value
-            .window_behavior
-            .state_defaults
-            .fullscreen
-            .clone()
-        };
-
-        let window = update_window_state(
-          window.clone().into(),
-          WindowState::Fullscreen(FullscreenStateConfig {
-            maximized: is_maximized,
-            ..fullscreen_state
-          }),
+      // A tile temporarily floats while moving. Its frame can cover the
+      // workspace even when the pointer is nowhere near the top edge.
+      let moving_tile = !active_drag.is_from_floating
+        && active_drag.operation
+          == Some(wm_common::ActiveDragOperation::Move);
+      let edge = if moving_tile {
+        let (workspace, edge) = drop_target(state, &nearest_monitor)?;
+        if matches!(edge, Some(DropPosition::Left | DropPosition::Right)) {
+          window.set_active_drag(None);
+          return drop_at_side(
+            window,
+            &workspace,
+            edge == Some(DropPosition::Left),
+            state,
+            config,
+          );
+        }
+        edge
+      } else {
+        None
+      };
+      let maximize = edge == Some(DropPosition::Top);
+      if maximize || (!moving_tile && (is_maximized || should_fullscreen))
+      {
+        return finish_fullscreen(
+          window,
+          maximize,
+          is_maximized,
           state,
           config,
-        )?;
-
-        window.set_active_drag(None);
-
-        if is_maximized {
-          // Dequeue the window from redraw if it's maximized, since the
-          // window is already in the correct state.
-          state
-            .pending_sync
-            .dequeue_container_from_redraw(window.clone());
-        } else {
-          // Force a redraw to snap the window to the monitor edges.
-          // TODO: Skip redraw if it's already matches fullscreen frame.
-          state.pending_sync.queue_container_to_redraw(window.clone());
-        }
-
-        return Ok(());
+        );
       }
 
       if active_drag.is_from_floating {
@@ -121,17 +112,13 @@ pub fn handle_window_moved_or_resized_end(
 
       let frame = window.native_properties().frame;
 
-      // Update the window's size based on the new frame position. This
-      // means we use the actual window dimensions as the source of truth.
-      set_window_size(
-        window.clone().into(),
-        Some(LengthValue::from_px(frame.width())),
-        Some(LengthValue::from_px(frame.height())),
+      window.set_active_drag(None);
+      super::resize_from_drag::resize_from_drag(
+        window,
+        &active_drag.initial_position,
+        &frame,
         state,
       )?;
-
-      window.set_active_drag(None);
-
       // Force a redraw of the window to snap it back to its original
       // position. This is necessary when:
       // - The window is the only tiling window in the workspace.
@@ -141,6 +128,53 @@ pub fn handle_window_moved_or_resized_end(
       //   size.
       state.pending_sync.queue_container_to_redraw(window.clone());
     }
+  }
+
+  Ok(())
+}
+
+/// Keep a native maximization or request one for a top-edge drop.
+fn finish_fullscreen(
+  window: &NonTilingWindow,
+  maximize: bool,
+  is_maximized: bool,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  let fullscreen_state =
+    if let WindowState::Fullscreen(fullscreen_state) = window.state() {
+      fullscreen_state
+    } else {
+      config
+        .value
+        .window_behavior
+        .state_defaults
+        .fullscreen
+        .clone()
+    };
+
+  let window = update_window_state(
+    window.clone().into(),
+    WindowState::Fullscreen(FullscreenStateConfig {
+      maximized: maximize || is_maximized,
+      ..fullscreen_state
+    }),
+    state,
+    config,
+  )?;
+
+  window.set_active_drag(None);
+
+  if is_maximized {
+    // Dequeue the window from redraw if it's maximized, since the
+    // window is already in the correct state.
+    state
+      .pending_sync
+      .dequeue_container_from_redraw(window.clone());
+  } else {
+    // Force a redraw to snap the window to the monitor edges.
+    // TODO: Skip redraw if it's already matches fullscreen frame.
+    state.pending_sync.queue_container_to_redraw(window.clone());
   }
 
   Ok(())
@@ -315,5 +349,106 @@ fn drop_position(mouse_pos: &Point, rect: &Rect) -> DropPosition {
     } else {
       DropPosition::Top
     }
+  }
+}
+
+/// Resolve the destination from the pointer, including on a second
+/// monitor.
+fn drop_target(
+  state: &WmState,
+  fallback: &crate::models::Monitor,
+) -> anyhow::Result<(Workspace, Option<DropPosition>)> {
+  let cursor = state.dispatcher.cursor_position()?;
+  let monitor = state
+    .monitor_at_point(&cursor)
+    .unwrap_or_else(|| fallback.clone());
+  let workspace = monitor
+    .displayed_workspace()
+    .context("No drop workspace.")?;
+  let edge = screen_edge(
+    &cursor,
+    &monitor.native_properties().bounds,
+    &workspace.to_rect()?,
+  );
+  Ok((workspace, edge))
+}
+
+/// Include the taskbar strip and a small margin inside the usable area.
+fn screen_edge(
+  cursor: &Point,
+  monitor: &Rect,
+  work: &Rect,
+) -> Option<DropPosition> {
+  const MARGIN: i32 = 12;
+  if cursor.y <= monitor.top + MARGIN {
+    Some(DropPosition::Top)
+  } else if cursor.x <= work.left + MARGIN {
+    Some(DropPosition::Left)
+  } else if cursor.x >= work.right - MARGIN {
+    Some(DropPosition::Right)
+  } else {
+    None
+  }
+}
+
+/// Insert at the workspace edge even when the pointer is over a nested
+/// row.
+fn drop_at_side(
+  window: &NonTilingWindow,
+  workspace: &Workspace,
+  left: bool,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  let parent = workspace.clone().into();
+  if workspace.tiling_direction() == TilingDirection::Vertical {
+    let children: Vec<_> = workspace.tiling_children().collect();
+    if children.len() > 1 {
+      let stack = SplitContainer::new(
+        TilingDirection::Vertical,
+        config.value.gaps.clone(),
+      );
+      wrap_in_split_container(&stack, &parent, &children)?;
+    }
+    workspace.set_tiling_direction(TilingDirection::Horizontal);
+  }
+  if window.parent().as_ref() != Some(&parent) {
+    move_container_within_tree(
+      &window.clone().into(),
+      &parent,
+      workspace.child_count(),
+      state,
+    )?;
+  }
+  // Use the normal insertion path, with one equal share at the outer edge.
+  window.set_insertion_target(Some(InsertionTarget {
+    target_parent: parent,
+    target_index: if left { 0 } else { workspace.child_count() },
+    prev_tiling_size: 1.0,
+    prev_sibling_count: 0,
+  }));
+  update_window_state(
+    window.as_window_container()?,
+    WindowState::Tiling,
+    state,
+    config,
+  )?;
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn edges_follow_pointer_on_offset_monitor_with_left_taskbar() {
+    let monitor = Rect::from_xy(-2560, 100, 2560, 1440);
+    let work = Rect::from_xy(-2508, 104, 2504, 1432);
+    let edge = |x, y| screen_edge(&Point { x, y }, &monitor, &work);
+    assert_eq!(edge(-2559, 800), Some(DropPosition::Left));
+    assert_eq!(edge(-1, 800), Some(DropPosition::Right));
+    assert_eq!(edge(-1400, 100), Some(DropPosition::Top));
+    assert_eq!(edge(-1400, 800), None);
+    assert_eq!(edge(-1400, 1539), None);
   }
 }
