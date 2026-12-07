@@ -552,13 +552,17 @@ mod tests {
     let frame_in_right_corner = Rect::from_xy(1919, 1050, 600, 600);
     assert!(is_in_corner(&frame_in_right_corner, &monitor));
 
-    let frame_in_left_corner = Rect::from_xy(1, 1050, 600, 600);
+    // Only the rightmost pixel of the hidden window remains on screen.
+    let frame_in_left_corner = Rect::from_xy(-599, 1050, 600, 600);
     assert!(is_in_corner(&frame_in_left_corner, &monitor));
   }
 
   #[test]
   fn does_not_match_non_corner_positions() {
     let monitor = Rect::from_xy(0, 0, 1920, 1080);
+    let visible = Rect::from_xy(1, 1050, 600, 600);
+    assert!(!is_in_corner(&visible, &monitor));
+
     let frame = Rect::from_xy(100, 100, 800, 600);
 
     assert!(!is_in_corner(&frame, &monitor));
