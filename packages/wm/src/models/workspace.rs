@@ -97,7 +97,7 @@ impl Workspace {
   }
 
   /// Gets the bounds of a workspace with the given outer gap config.
-  fn workspace_rect_with_gap_config(
+  pub(crate) fn workspace_rect_with_gap_config(
     &self,
     outer_gaps: &RectDelta,
   ) -> anyhow::Result<Rect> {

@@ -177,6 +177,9 @@ async fn start_wm(
   }
 
   // Create an interval for periodically cleaning up invalid windows.
+  let mut preview_tick = tokio::time::interval(Duration::from_millis(24));
+  preview_tick
+    .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
   let mut cleanup_interval = tokio::time::interval(Duration::from_secs(5));
 
   loop {
@@ -209,6 +212,10 @@ async fn start_wm(
         tracing::debug!("Received keyboard event: {:?}", event);
         wm.process_event(PlatformEvent::Keybinding(event), &mut config)
       }
+      _ = preview_tick.tick(), if wm.state.preview_window.is_some() => {
+        events::refresh_drop_preview(&mut wm.state, &config);
+        Ok(())
+      },
       _ = cleanup_interval.tick() => {
         if wm.state.is_paused {
           Ok(())

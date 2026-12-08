@@ -1,0 +1,416 @@
+use anyhow::Context;
+use wm_common::{TilingDirection, WmEvent};
+use wm_platform::{Point, Rect};
+
+use crate::{
+  commands::container::{
+    attach_container, detach_container, set_focused_descendant,
+    wrap_in_split_container,
+  },
+  models::{
+    Container, DirectionContainer, NonTilingWindow, SplitContainer,
+    TilingContainer, Workspace,
+  },
+  traits::{
+    CommonGetters, PositionGetters, TilingDirectionGetters,
+    TilingSizeGetters, WindowGetters, MIN_TILING_SIZE,
+  },
+  user_config::UserConfig,
+  wm_state::WmState,
+};
+
+/// A read-only description of the slot. Hovering never edits the live
+/// tree.
+pub(super) enum DropPlan {
+  Maximize(Rect),
+  Tile(Slot),
+}
+
+pub(super) struct Slot {
+  workspace: Workspace,
+  destination: Destination,
+  axis: TilingDirection,
+  index: usize,
+  shares: Vec<f32>,
+  bounds: Rect,
+  gap: i32,
+}
+
+enum Destination {
+  Existing(DirectionContainer),
+  Split(TilingContainer),
+  Side,
+}
+
+/// Follow the nearest branch even when the cursor is over an inner gap.
+fn nearest_tile(
+  mut parent: DirectionContainer,
+  point: &Point,
+) -> anyhow::Result<(DirectionContainer, Option<TilingContainer>)> {
+  loop {
+    let mut best = None;
+    for child in parent.tiling_children() {
+      let distance = child.to_rect()?.distance_to_point(point);
+      if best.as_ref().is_none_or(|(d, _)| distance < *d) {
+        best = Some((distance, child));
+      }
+    }
+    match best {
+      Some((_, TilingContainer::Split(split))) => {
+        parent = split.into();
+      }
+      other => return Ok((parent, other.map(|(_, child)| child))),
+    }
+  }
+}
+
+impl DropPlan {
+  pub(super) fn resolve(
+    window: &NonTilingWindow,
+    state: &WmState,
+    config: &UserConfig,
+  ) -> anyhow::Result<Self> {
+    let point = state.dispatcher.cursor_position()?;
+    let monitor = state
+      .monitor_at_point(&point)
+      .or_else(|| window.monitor())
+      .context("No drop monitor.")?;
+    let workspace = monitor
+      .displayed_workspace()
+      .context("No drop workspace.")?;
+    let area = workspace.to_rect()?;
+    let edge =
+      screen_edge(&point, &monitor.native_properties().bounds, &area);
+    if edge == Some(DropPosition::Top) {
+      return Ok(Self::Maximize(monitor.native_properties().working_area));
+    }
+    let root: DirectionContainer = workspace.clone().into();
+    let side =
+      matches!(edge, Some(DropPosition::Left | DropPosition::Right));
+    let (parent, nearest) = if side {
+      (root.clone(), None)
+    } else {
+      nearest_tile(root.clone(), &point)?
+    };
+    let children = parent.tiling_children().collect::<Vec<_>>();
+    let mut bounds = parent.to_rect()?;
+    let mut axis = parent.tiling_direction();
+    let mut destination = Destination::Existing(parent.clone());
+    let mut index = 0;
+    let mut weights = children
+      .iter()
+      .map(TilingSizeGetters::tiling_size)
+      .collect::<Vec<_>>();
+    if parent == root && !children.is_empty() {
+      bounds = workspace
+        .workspace_rect_with_gap_config(&config.value.gaps.outer_gap)?;
+    }
+    if side {
+      if axis == TilingDirection::Vertical && !children.is_empty() {
+        weights = vec![1.0];
+      }
+      axis = TilingDirection::Horizontal;
+      index = if edge == Some(DropPosition::Left) {
+        0
+      } else {
+        weights.len()
+      };
+      destination = Destination::Side;
+    } else if let Some(child) = nearest {
+      let rect = child.to_rect()?;
+      let position = drop_position(&point, &rect);
+      let after = usize::from(matches!(
+        position,
+        DropPosition::Bottom | DropPosition::Right
+      ));
+      let horizontal =
+        matches!(position, DropPosition::Left | DropPosition::Right);
+      if horizontal == (axis == TilingDirection::Horizontal) {
+        index = children
+          .iter()
+          .position(|c| c.id() == child.id())
+          .context("Missing drop neighbour.")?
+          + after;
+      } else {
+        // A split keeps the parent's tile count, including single-tile
+        // gaps.
+        bounds = rect;
+        axis = axis.inverse();
+        weights = vec![1.0];
+        index = after;
+        destination = Destination::Split(child);
+      }
+    }
+    let gap = if let Some(child) = children.first() {
+      let gaps = child.inner_gaps()?;
+      if axis == TilingDirection::Horizontal {
+        gaps.0
+      } else {
+        gaps.1
+      }
+    } else {
+      0
+    };
+    let previous = window.insertion_target().filter(|old| {
+      matches!(destination, Destination::Existing(_))
+        && old.target_parent.id() == parent.id()
+        && old.prev_sibling_count == weights.len()
+    });
+    let shares = insert_shares(
+      weights,
+      index,
+      previous.map(|old| old.prev_tiling_size),
+    );
+    Ok(Self::Tile(Slot {
+      workspace,
+      destination,
+      axis,
+      index,
+      shares,
+      bounds,
+      gap,
+    }))
+  }
+
+  #[cfg(target_os = "windows")]
+  pub(super) fn rect(&self) -> Rect {
+    match self {
+      Self::Maximize(rect) => rect.clone(),
+      Self::Tile(slot) => slot_rect(
+        &slot.bounds,
+        &slot.axis,
+        slot.gap,
+        &slot.shares,
+        slot.index,
+      ),
+    }
+  }
+}
+
+/// Preserve a returning tile's share. Otherwise use the normal equal
+/// insertion share and distribute the cost above the existing size floor.
+#[allow(clippy::cast_precision_loss)]
+fn insert_shares(
+  mut weights: Vec<f32>,
+  index: usize,
+  previous: Option<f32>,
+) -> Vec<f32> {
+  if weights.is_empty() {
+    return vec![1.0];
+  }
+  let count = weights.len() as f32;
+  let floor = MIN_TILING_SIZE.min(0.5 / (count + 1.0));
+  let share = previous
+    .unwrap_or(1.0 / (count + 1.0))
+    .clamp(floor, 1.0 - count * floor);
+  let available: f32 = weights.iter().map(|v| (v - floor).max(0.0)).sum();
+  for weight in &mut weights {
+    let ratio = if available > 0.0 {
+      (*weight - floor).max(0.0) / available
+    } else {
+      1.0 / count
+    };
+    *weight = floor + ratio * (1.0 - share - count * floor);
+  }
+  weights.insert(index, share);
+  weights
+}
+
+/// Use the same per-child pixel rounding as `PositionGetters`.
+#[cfg(any(target_os = "windows", test))]
+fn slot_rect(
+  bounds: &Rect,
+  axis: &TilingDirection,
+  gap: i32,
+  shares: &[f32],
+  index: usize,
+) -> Rect {
+  let horizontal = *axis == TilingDirection::Horizontal;
+  let length = if horizontal {
+    bounds.width()
+  } else {
+    bounds.height()
+  };
+  let available =
+    length - gap * i32::try_from(shares.len() - 1).unwrap_or(i32::MAX);
+  let pixels = |share| crate::traits::tile_pixels(axis, available, share);
+  let offset = shares[..index]
+    .iter()
+    .map(|s| pixels(*s) + gap)
+    .sum::<i32>();
+  let size = pixels(shares[index]);
+  if horizontal {
+    Rect::from_xy(bounds.left + offset, bounds.top, size, bounds.height())
+  } else {
+    Rect::from_xy(bounds.left, bounds.top + offset, bounds.width(), size)
+  }
+}
+
+impl Slot {
+  /// Materialize the planned parent only on release.
+  pub(super) fn apply(
+    self,
+    window: &NonTilingWindow,
+    state: &mut WmState,
+    config: &UserConfig,
+  ) -> anyhow::Result<()> {
+    let root: Container = self.workspace.clone().into();
+    let focused = window.has_focus(None);
+    let source = window.workspace().context("Missing drag workspace.")?;
+    let parent: Container = match self.destination {
+      Destination::Existing(parent) => parent.into(),
+      Destination::Split(child) => {
+        let parent = child.parent().context("Detached drop target.")?;
+        let split =
+          SplitContainer::new(self.axis, config.value.gaps.clone());
+        wrap_in_split_container(&split, &parent, &[child])?;
+        split.into()
+      }
+      Destination::Side => {
+        if self.workspace.tiling_direction() == TilingDirection::Vertical {
+          let children =
+            self.workspace.tiling_children().collect::<Vec<_>>();
+          if children.len() > 1 {
+            let stack = SplitContainer::new(
+              TilingDirection::Vertical,
+              config.value.gaps.clone(),
+            );
+            wrap_in_split_container(&stack, &root, &children)?;
+          }
+          self
+            .workspace
+            .set_tiling_direction(TilingDirection::Horizontal);
+        }
+        root
+      }
+    };
+    let index = parent
+      .children()
+      .iter()
+      .filter(|c| c.id() != window.id())
+      .enumerate()
+      .filter(|(_, c)| c.as_tiling_container().is_ok())
+      .nth(self.index)
+      .map_or(parent.child_count(), |(i, _)| i);
+    // Attach directly so automatic flattening cannot remove a freshly
+    // created split between choosing the slot and inserting its tile.
+    let tile = window.to_tiling(config.value.gaps.clone());
+    tile.set_active_drag(None);
+    let placed: Container = tile.into();
+    detach_container(window.clone().into())?;
+    attach_container(&placed, &parent, Some(index))?;
+    for (child, share) in parent.tiling_children().zip(self.shares) {
+      child.set_tiling_size(share);
+    }
+    if focused {
+      set_focused_descendant(&placed, None);
+    }
+    state
+      .pending_sync
+      .queue_container_to_redraw(self.workspace.clone())
+      .queue_workspace_to_reorder(source)
+      .queue_workspace_to_reorder(self.workspace);
+    if focused {
+      state.emit_event(WmEvent::FocusedContainerMoved {
+        focused_container: placed.to_dto()?,
+      });
+    }
+    Ok(())
+  }
+}
+
+/// Represents where the window was dropped over another.
+#[derive(Debug, Clone, PartialEq)]
+enum DropPosition {
+  Top,
+  Bottom,
+  Left,
+  Right,
+}
+
+/// Gets the drop position for a window based on the mouse position.
+///
+/// This approach divides the window rect into an "X", creating four
+/// triangular quadrants, to determine which side the cursor is closest to.
+fn drop_position(mouse_pos: &Point, rect: &Rect) -> DropPosition {
+  let delta_x = mouse_pos.x - rect.center_point().x;
+  let delta_y = mouse_pos.y - rect.center_point().y;
+
+  if delta_x.abs() > delta_y.abs() {
+    // Window is in the left or right triangle.
+    if delta_x > 0 {
+      DropPosition::Right
+    } else {
+      DropPosition::Left
+    }
+  } else {
+    // Window is in the top or bottom triangle.
+    if delta_y > 0 {
+      DropPosition::Bottom
+    } else {
+      DropPosition::Top
+    }
+  }
+}
+
+/// Include the taskbar strip and a small margin inside the usable area.
+fn screen_edge(
+  cursor: &Point,
+  monitor: &Rect,
+  work: &Rect,
+) -> Option<DropPosition> {
+  const MARGIN: i32 = 12;
+  if cursor.y <= monitor.top + MARGIN {
+    Some(DropPosition::Top)
+  } else if cursor.x <= work.left + MARGIN {
+    Some(DropPosition::Left)
+  } else if cursor.x >= work.right - MARGIN {
+    Some(DropPosition::Right)
+  } else {
+    None
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  #[test]
+  fn preview_preserves_unequal_columns_and_gaps() {
+    let shares = insert_shares(vec![0.5, 0.5], 1, Some(0.4));
+    assert_eq!(
+      slot_rect(
+        &Rect::from_xy(-1000, 10, 1008, 600),
+        &TilingDirection::Horizontal,
+        4,
+        &shares,
+        1
+      ),
+      Rect::from_xy(-696, 10, 400, 600)
+    );
+  }
+  #[test]
+  fn lower_half_starts_after_gap() {
+    let shares = insert_shares(vec![1.0], 1, None);
+    assert_eq!(
+      slot_rect(
+        &Rect::from_xy(52, 4, 820, 1432),
+        &TilingDirection::Vertical,
+        4,
+        &shares,
+        1
+      ),
+      Rect::from_xy(52, 722, 820, 714)
+    );
+  }
+  #[test]
+  fn edges_follow_pointer_on_offset_monitor_with_left_taskbar() {
+    let monitor = Rect::from_xy(-2560, 100, 2560, 1440);
+    let work = Rect::from_xy(-2508, 104, 2504, 1432);
+    let edge = |x, y| screen_edge(&Point { x, y }, &monitor, &work);
+    assert_eq!(edge(-2559, 800), Some(DropPosition::Left));
+    assert_eq!(edge(-1, 800), Some(DropPosition::Right));
+    assert_eq!(edge(-1400, 100), Some(DropPosition::Top));
+    assert_eq!(edge(-1400, 800), None);
+    assert_eq!(edge(-1400, 1539), None);
+  }
+}

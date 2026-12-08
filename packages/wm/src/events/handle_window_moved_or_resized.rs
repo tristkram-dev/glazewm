@@ -493,6 +493,11 @@ fn update_drag_state(
         config,
       )?;
 
+      #[cfg(target_os = "windows")]
+      {
+        state.preview_window = Some(window.clone());
+      }
+
       // `update_window_state` automatically adds the window for redraw,
       // which we don't want in this case. However, for fullscreen windows,
       // we do actually want it to be resized initially so that it's

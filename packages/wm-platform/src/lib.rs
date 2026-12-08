@@ -5,6 +5,8 @@
 mod dispatcher;
 mod display;
 mod display_listener;
+#[cfg(target_os = "windows")]
+mod drop_preview;
 mod error;
 mod event_loop;
 mod keybinding_listener;

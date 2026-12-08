@@ -1,6 +1,20 @@
 use ambassador::delegatable_trait;
 use wm_platform::Rect;
 
+/// The preview and the live layout must round each sibling identically.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+pub(crate) fn tile_pixels(
+  axis: &wm_common::TilingDirection,
+  available: i32,
+  share: f32,
+) -> i32 {
+  let pixels = available as f32 * share;
+  match axis {
+    wm_common::TilingDirection::Horizontal => pixels.round() as i32,
+    wm_common::TilingDirection::Vertical => pixels as i32,
+  }
+}
+
 #[delegatable_trait]
 pub trait PositionGetters {
   fn to_rect(&self) -> anyhow::Result<Rect>;
@@ -29,32 +43,24 @@ macro_rules! impl_position_getters_as_resizable {
           TilingDirection::Horizontal => horizontal_gap,
         };
 
-        #[allow(
-          clippy::cast_precision_loss,
-          clippy::cast_possible_truncation,
-          clippy::cast_possible_wrap
-        )]
-        let (width, height) = match parent.tiling_direction() {
+        let axis = parent.tiling_direction();
+        let gaps =
+          inner_gap * i32::try_from(self.tiling_siblings().count())?;
+        let pixels = |length| {
+          $crate::traits::tile_pixels(
+            &axis,
+            length - gaps,
+            self.tiling_size(),
+          )
+        };
+        let (width, height) = match axis {
           TilingDirection::Vertical => {
-            let available_height = parent_rect.height()
-              - inner_gap * self.tiling_siblings().count() as i32;
-
-            let height =
-              (self.tiling_size() * available_height as f32) as i32;
-
-            (parent_rect.width(), height)
+            (parent_rect.width(), pixels(parent_rect.height()))
           }
           TilingDirection::Horizontal => {
-            let available_width = parent_rect.width()
-              - inner_gap * self.tiling_siblings().count() as i32;
-
-            let width =
-              (available_width as f32 * self.tiling_size()).round() as i32;
-
-            (width, parent_rect.height())
+            (pixels(parent_rect.width()), parent_rect.height())
           }
         };
-
         let (x, y) = {
           let mut prev_siblings = self
             .prev_siblings()

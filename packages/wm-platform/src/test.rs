@@ -5,6 +5,8 @@ extern crate libtest_mimic_collect;
 
 mod dispatcher;
 mod display;
+#[cfg(target_os = "windows")]
+mod drop_preview;
 mod error;
 mod event_loop;
 mod keybinding_listener;

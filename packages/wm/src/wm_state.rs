@@ -35,6 +35,8 @@ pub struct WmState {
   pub dispatcher: Dispatcher,
 
   pub pending_sync: PendingSync,
+  pub preview_window: Option<WindowContainer>,
+  pub preview_rect: Option<Rect>,
 
   /// Name of the most recently focused workspace.
   ///
@@ -87,6 +89,8 @@ impl WmState {
       root_container: RootContainer::new(),
       dispatcher,
       pending_sync: PendingSync::default(),
+      preview_window: None,
+      preview_rect: None,
       prev_effects_window: None,
       recent_workspace_name: None,
       unmanaged_or_minimized_timestamp: None,
@@ -624,23 +628,6 @@ impl WmState {
     non_minimized_focus_target
       .or(descendant_focus_order.first().cloned())
       .or(Some(workspace.into()))
-  }
-
-  /// Returns all containers that contain the given point.
-  #[allow(clippy::unused_self)]
-  pub fn containers_at_point(
-    &self,
-    origin_container: &Container,
-    point: &Point,
-  ) -> Vec<Container> {
-    origin_container
-      .descendants()
-      .filter(|descendant| {
-        descendant
-          .to_rect()
-          .is_ok_and(|rect| rect.contains_point(point))
-      })
-      .collect()
   }
 
   /// Returns the monitor that contains the given point.
