@@ -220,6 +220,7 @@ async fn start_wm(
         if wm.state.is_paused {
           Ok(())
         } else {
+          wm.state.preview_point = None;
           wm.state.cleanup_invalid_windows()
         }
       },

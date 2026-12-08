@@ -80,6 +80,7 @@ impl WindowManager {
   ) -> anyhow::Result<()> {
     let state = &mut self.state;
 
+    state.preview_point = None;
     match event {
       PlatformEvent::DisplaySettingsChanged => {
         handle_display_settings_changed(state, config)
@@ -158,6 +159,7 @@ impl WindowManager {
   ) -> anyhow::Result<Uuid> {
     let state = &mut self.state;
 
+    state.preview_point = None;
     // Get the container to run WM commands with.
     let subject_container = match subject_container_id {
       Some(id) => state.container_by_id(id).with_context(|| {
@@ -773,6 +775,9 @@ impl WindowManager {
       }
       InvokeCommand::WmReloadConfig => reload_config(state, config),
       InvokeCommand::WmTogglePause => {
+        if !state.is_paused {
+          crate::events::cancel_active_drags(state, config)?;
+        }
         toggle_pause(state);
         Ok(())
       }

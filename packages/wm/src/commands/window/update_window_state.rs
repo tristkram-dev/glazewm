@@ -164,13 +164,23 @@ fn set_non_tiling(
     WindowContainer::TilingWindow(window) => {
       let parent = window.parent().context("No parent")?;
 
+      let sibling_count = window.tiling_siblings().count();
+      let drag_neighbour = if window.active_drag().is_some()
+        && parent.is_split()
+        && sibling_count == 1
+      {
+        window.tiling_siblings().next().map(|s| s.id())
+      } else {
+        None
+      };
       let non_tiling_window = window.to_non_tiling(
         target_state.clone(),
         Some(InsertionTarget {
           target_parent: parent.clone(),
           target_index: window.index(),
           prev_tiling_size: window.tiling_size(),
-          prev_sibling_count: window.tiling_siblings().count(),
+          prev_sibling_count: sibling_count,
+          drag_neighbour,
         }),
       );
 

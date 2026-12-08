@@ -6,4 +6,6 @@ pub struct InsertionTarget {
   pub target_index: usize,
   pub prev_tiling_size: f32,
   pub prev_sibling_count: usize,
+  /// The other tile survives when dragging one half collapses a split.
+  pub drag_neighbour: Option<uuid::Uuid>,
 }

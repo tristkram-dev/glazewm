@@ -9,7 +9,6 @@ use crate::{
   },
   models::{Container, SplitContainer, TilingContainer, Workspace},
   traits::{CommonGetters, TilingDirectionGetters, TilingSizeGetters},
-  user_config::UserConfig,
 };
 
 #[derive(Debug, PartialEq)]
@@ -130,7 +129,7 @@ impl Zone {
   pub(super) fn prepare(
     self,
     workspace: &Workspace,
-    config: &UserConfig,
+    gaps: &wm_common::GapsConfig,
   ) -> anyhow::Result<Container> {
     let root: Container = workspace.clone().into();
     let pair = workspace
@@ -160,7 +159,7 @@ impl Zone {
     }
     let group =
       |axis, tiles: &[TilingContainer]| -> anyhow::Result<Container> {
-        let split = SplitContainer::new(axis, config.value.gaps.clone());
+        let split = SplitContainer::new(axis, gaps.clone());
         wrap_in_split_container(&split, &root, tiles)?;
         Ok(split.into())
       };
@@ -201,6 +200,91 @@ impl Zone {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  // No native calls. Exercise the actual tree operations, including the
+  // distinction between screen order and most-recently-focused order.
+  #[cfg(target_os = "windows")]
+  #[test]
+  fn regrouping_a_nested_pair_preserves_order_focus_and_total_share() {
+    use wm_common::{GapsConfig, WorkspaceConfig};
+    use wm_platform::{NativeWindow, NativeWindowWindowsExt, RectDelta};
+
+    use crate::{
+      commands::container::{
+        attach_container, detach_container, set_focused_descendant,
+      },
+      models::{NativeWindowProperties, TilingWindow},
+    };
+    let gaps = GapsConfig::default();
+    let workspace = Workspace::new(
+      WorkspaceConfig {
+        name: "test".into(),
+        display_name: None,
+        bind_to_monitor: None,
+        keep_alive: false,
+      },
+      gaps.clone(),
+      Horizontal,
+    );
+    let root: Container = workspace.clone().into();
+    let tile = |handle| -> Container {
+      let frame = Rect::from_xy(0, 0, 800, 600);
+      TilingWindow::new(
+        None,
+        NativeWindow::from_handle(handle),
+        NativeWindowProperties {
+          title: String::new(),
+          class_name: String::new(),
+          process_name: String::new(),
+          frame: frame.clone(),
+          is_minimized: false,
+          is_maximized: false,
+          is_resizable: true,
+          shadow_borders: RectDelta::zero(),
+        },
+        None,
+        RectDelta::zero(),
+        frame,
+        false,
+        gaps.clone(),
+        vec![],
+        None,
+      )
+      .into()
+    };
+    let (a, b) = (tile(1), tile(2));
+    attach_container(&a, &root, None).unwrap();
+    attach_container(&b, &root, None).unwrap();
+    set_focused_descendant(&b, None);
+    for axis in [Vertical, Horizontal, Vertical] {
+      Zone::Half {
+        axis: axis.clone(),
+        after: false,
+      }
+      .prepare(&workspace, &gaps)
+      .unwrap();
+      assert_eq!(workspace.tiling_direction(), axis);
+      assert_eq!(workspace.tiling_children().count(), 1);
+      let group = a.parent().unwrap();
+      assert_eq!(group.id(), b.parent().unwrap().id());
+      assert_eq!(
+        group.as_direction_container().unwrap().tiling_direction(),
+        axis.inverse()
+      );
+      assert_eq!((a.index(), b.index()), (0, 1));
+      assert!(b.has_focus(None));
+      assert!(!a.has_focus(None));
+      let shares = group
+        .tiling_children()
+        .map(|c| c.tiling_size())
+        .collect::<Vec<_>>();
+      assert_eq!(shares, vec![0.5, 0.5]);
+    }
+    let group = a.parent().unwrap();
+    detach_container(a).unwrap();
+    detach_container(b).unwrap();
+    assert!(group.is_detached());
+  }
 
   #[test]
   fn compact_targets_on_offset_monitor() {

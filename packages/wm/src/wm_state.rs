@@ -37,6 +37,8 @@ pub struct WmState {
   pub pending_sync: PendingSync,
   pub preview_window: Option<WindowContainer>,
   pub preview_rect: Option<Rect>,
+  /// Valid only until the next platform event, command or cleanup.
+  pub preview_point: Option<(i32, i32)>,
 
   /// Name of the most recently focused workspace.
   ///
@@ -91,6 +93,7 @@ impl WmState {
       pending_sync: PendingSync::default(),
       preview_window: None,
       preview_rect: None,
+      preview_point: None,
       prev_effects_window: None,
       recent_workspace_name: None,
       unmanaged_or_minimized_timestamp: None,

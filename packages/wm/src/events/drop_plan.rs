@@ -24,7 +24,7 @@ use crate::{
 /// A read-only description of the slot. Hovering never edits the live
 /// tree.
 pub(super) enum DropPlan {
-  Maximize(Rect),
+  Maximize(Workspace, Rect),
   Tile(Slot),
 }
 
@@ -45,24 +45,44 @@ enum Destination {
   Zone(zones::Zone),
 }
 
-/// Follow the nearest branch even when the cursor is over an inner gap.
+/// A point inside a tile always wins. In a gap, measure to the
+/// nearest boundary and keep the first sibling on ties.
+fn nearest<T>(
+  items: impl IntoIterator<Item = anyhow::Result<(T, Rect)>>,
+  point: &Point,
+) -> anyhow::Result<Option<(T, Rect)>> {
+  let mut best = None;
+  for item in items {
+    let (child, rect) = item?;
+    let dx = (i64::from(rect.left) - i64::from(point.x))
+      .max(i64::from(point.x) - i64::from(rect.right))
+      .max(0);
+    let dy = (i64::from(rect.top) - i64::from(point.y))
+      .max(i64::from(point.y) - i64::from(rect.bottom))
+      .max(0);
+    let distance = i128::from(dx).pow(2) + i128::from(dy).pow(2);
+    if distance == 0 {
+      return Ok(Some((child, rect)));
+    }
+    if best.as_ref().is_none_or(|(d, _)| distance < *d) {
+      best = Some((distance, (child, rect)));
+    }
+  }
+  Ok(best.map(|(_, item)| item))
+}
+
 fn nearest_tile(
   mut parent: DirectionContainer,
   point: &Point,
-) -> anyhow::Result<Option<TilingContainer>> {
+) -> anyhow::Result<(TilingContainer, Rect)> {
   loop {
-    let mut best = None;
-    for child in parent.tiling_children() {
-      let distance = child.to_rect()?.distance_to_point(point);
-      if best.as_ref().is_none_or(|(d, _)| distance < *d) {
-        best = Some((distance, child));
-      }
-    }
-    match best {
-      Some((_, TilingContainer::Split(split))) => {
-        parent = split.into();
-      }
-      other => return Ok(other.map(|(_, child)| child)),
+    let candidates = parent.tiling_children().map(|child| {
+      let rect = child.to_rect()?;
+      Ok((child, rect))
+    });
+    match nearest(candidates, point)?.context("Missing drop neighbour.")? {
+      (TilingContainer::Split(split), _) => parent = split.into(),
+      leaf => return Ok(leaf),
     }
   }
 }
@@ -72,10 +92,26 @@ impl DropPlan {
     window: &NonTilingWindow,
     state: &WmState,
     config: &UserConfig,
+    point: &Point,
   ) -> anyhow::Result<Self> {
-    let point = state.dispatcher.cursor_position()?;
+    let plan = Self::at_pointer(window, state, config, point)?;
+    if let Self::Tile(slot) = &plan {
+      anyhow::ensure!(
+        fits(&slot.bounds, &slot.axis, slot.gap, &slot.shares),
+        "Not enough space for this drop."
+      );
+    }
+    Ok(plan)
+  }
+
+  fn at_pointer(
+    window: &NonTilingWindow,
+    state: &WmState,
+    config: &UserConfig,
+    point: &Point,
+  ) -> anyhow::Result<Self> {
     let monitor = state
-      .monitor_at_point(&point)
+      .monitor_at_point(point)
       .or_else(|| window.monitor())
       .context("No drop monitor.")?;
     let workspace = monitor
@@ -83,9 +119,12 @@ impl DropPlan {
       .context("No drop workspace.")?;
     let area = workspace.to_rect()?;
     let edge =
-      screen_edge(&point, &monitor.native_properties().bounds, &area);
+      screen_edge(point, &monitor.native_properties().bounds, &area);
     if edge == Some(DropPosition::Top) {
-      return Ok(Self::Maximize(monitor.native_properties().working_area));
+      return Ok(Self::Maximize(
+        workspace,
+        monitor.native_properties().working_area,
+      ));
     }
     let root: DirectionContainer = workspace.clone().into();
     let children = root.tiling_children().collect::<Vec<_>>();
@@ -138,15 +177,13 @@ impl DropPlan {
         gap: gaps.0,
       }));
     }
-    let child =
-      nearest_tile(root, &point)?.context("Missing drop neighbour.")?;
-    let rect = child.to_rect()?;
+    let (child, rect) = nearest_tile(root, point)?;
     if let Some(slot) =
-      zones::plan(&workspace, &point, &area, &rect, &bounds, gaps)
+      zones::plan(&workspace, point, &area, &rect, &bounds, gaps)
     {
       return Ok(Self::Tile(slot));
     }
-    let (axis, index, gap) = match drop_position(&point, &rect) {
+    let (axis, index, gap) = match drop_position(point, &rect) {
       DropPosition::Left => (TilingDirection::Horizontal, 0, gaps.0),
       DropPosition::Right => (TilingDirection::Horizontal, 1, gaps.0),
       DropPosition::Top => (TilingDirection::Vertical, 0, gaps.1),
@@ -174,7 +211,7 @@ impl DropPlan {
   #[cfg(target_os = "windows")]
   pub(super) fn rect(&self) -> Rect {
     match self {
-      Self::Maximize(rect) => rect.clone(),
+      Self::Maximize(_, rect) => rect.clone(),
       Self::Tile(slot) => slot_rect(
         &slot.bounds,
         &slot.axis,
@@ -215,6 +252,40 @@ fn insert_shares(
   weights
 }
 
+/// Validate every sibling before either previewing or mutating the tree.
+fn fits(
+  bounds: &Rect,
+  axis: &TilingDirection,
+  gap: i32,
+  shares: &[f32],
+) -> bool {
+  let length = if *axis == TilingDirection::Horizontal {
+    bounds.width()
+  } else {
+    bounds.height()
+  };
+  let Some(count) = shares
+    .len()
+    .checked_sub(1)
+    .and_then(|n| i32::try_from(n).ok())
+  else {
+    return false;
+  };
+  let Some(space) =
+    gap.checked_mul(count).and_then(|g| length.checked_sub(g))
+  else {
+    return false;
+  };
+  bounds.width() > 0
+    && bounds.height() > 0
+    && space > 0
+    && shares.iter().all(|&s| {
+      s.is_finite()
+        && s > 0.0
+        && crate::traits::tile_pixels(axis, space, s) > 0
+    })
+}
+
 /// Use the same per-child pixel rounding as `PositionGetters`.
 fn slot_rect(
   bounds: &Rect,
@@ -245,6 +316,46 @@ fn slot_rect(
 }
 
 impl Slot {
+  /// A two-child split is flattened while dragging. Its detached parent
+  /// still records the axis, but only the surviving neighbour is live.
+  pub(super) fn cancelled_pair(window: &NonTilingWindow) -> Option<Self> {
+    let old = window.insertion_target()?;
+    let id = old.drag_neighbour?;
+    let split = old.target_parent.as_split()?;
+    if !split.is_detached() {
+      return None;
+    }
+    let workspace = window.workspace()?;
+    let child = workspace
+      .descendants()
+      .find(|c| c.id() == id)?
+      .as_tiling_container()
+      .ok()?;
+    let bounds = child.to_rect().ok()?;
+    let axis = split.tiling_direction();
+    let gaps = child.inner_gaps().ok()?;
+    let gap = if axis == TilingDirection::Horizontal {
+      gaps.0
+    } else {
+      gaps.1
+    };
+    let index = old.target_index.min(1);
+    let mut shares = vec![1.0 - old.prev_tiling_size];
+    shares.insert(index, old.prev_tiling_size);
+    if !fits(&bounds, &axis, gap, &shares) {
+      return None;
+    }
+    Some(Self {
+      workspace,
+      destination: Destination::Split(child),
+      axis,
+      index,
+      shares,
+      bounds,
+      gap,
+    })
+  }
+
   /// Materialize the planned parent only on release.
   pub(super) fn apply(
     self,
@@ -255,6 +366,19 @@ impl Slot {
     let root: Container = self.workspace.clone().into();
     let focused = window.has_focus(None);
     let source = window.workspace().context("Missing drag workspace.")?;
+    let tile = window.to_tiling(config.value.gaps.clone());
+    if source.id() != self.workspace.id() {
+      let monitor = source.monitor().context("No source monitor.")?;
+      tile.set_has_pending_dpi_adjustment(
+        monitor.has_dpi_difference(&self.workspace.clone().into())?,
+      );
+      tile.set_floating_placement(
+        tile
+          .floating_placement()
+          .translate_to_center(&self.workspace.to_rect()?),
+      );
+    }
+    tile.set_active_drag(None);
     let parent: Container = match self.destination {
       Destination::Root => {
         self.workspace.set_tiling_direction(self.axis);
@@ -267,7 +391,9 @@ impl Slot {
         wrap_in_split_container(&split, &parent, &[child])?;
         split.into()
       }
-      Destination::Zone(zone) => zone.prepare(&self.workspace, config)?,
+      Destination::Zone(zone) => {
+        zone.prepare(&self.workspace, &config.value.gaps)?
+      }
       Destination::Side => {
         if self.workspace.tiling_direction() == TilingDirection::Vertical {
           let children =
@@ -286,6 +412,11 @@ impl Slot {
         root
       }
     };
+    anyhow::ensure!(
+      parent.tiling_children().count() + 1 == self.shares.len()
+        && self.index < self.shares.len(),
+      "Drop neighbour count changed."
+    );
     let index = parent
       .children()
       .iter()
@@ -296,8 +427,6 @@ impl Slot {
       .map_or(parent.child_count(), |(i, _)| i);
     // Attach directly so automatic flattening cannot remove a freshly
     // created split between choosing the slot and inserting its tile.
-    let tile = window.to_tiling(config.value.gaps.clone());
-    tile.set_active_drag(None);
     let placed: Container = tile.into();
     detach_container(window.clone().into())?;
     attach_container(&placed, &parent, Some(index))?;
@@ -383,6 +512,49 @@ fn screen_edge(
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn unequal_tiles_and_gaps_choose_the_actual_neighbour() {
+    let pick = |a, b, x, y| {
+      nearest([Ok((0, a)), Ok((1, b))], &Point { x, y })
+        .unwrap()
+        .unwrap()
+        .0
+    };
+    let wide = Rect::from_xy(52, 4, 1900, 1432);
+    let narrow = Rect::from_xy(1956, 4, 600, 1432);
+    assert_eq!(pick(narrow.clone(), wide.clone(), 1500, 720), 1);
+    assert_eq!(pick(wide.clone(), narrow.clone(), 1953, 720), 0);
+    assert_eq!(pick(wide.clone(), narrow.clone(), 1954, 720), 0);
+    assert_eq!(pick(wide, narrow, 1955, 720), 1);
+    assert_eq!(
+      pick(
+        Rect::from_xy(-900, 0, 800, 200),
+        Rect::from_xy(-900, 204, 800, 1000),
+        -400,
+        360
+      ),
+      1
+    );
+    assert_eq!(
+      pick(
+        Rect::from_xy(-2000, 0, 400, 900),
+        Rect::from_xy(-1596, 0, 1400, 900),
+        -1450,
+        400
+      ),
+      1
+    );
+  }
+  #[test]
+  fn reject_impossible_siblings_before_showing_a_drop() {
+    let area = Rect::from_xy(0, 0, 6, 6);
+    for axis in [TilingDirection::Horizontal, TilingDirection::Vertical] {
+      assert!(fits(&area, &axis, 4, &[0.5, 0.5]));
+      assert!(!fits(&area, &axis, 6, &[0.5, 0.5]));
+      assert!(!fits(&area, &axis, 4, &[0.99, 0.01]));
+      assert!(!fits(&area, &axis, 4, &[0.5, f32::NAN]));
+    }
+  }
   #[test]
   fn same_four_targets_in_wide_and_tall_tiles() {
     for (w, h) in [(1600, 200), (200, 1600), (800, 800)] {
