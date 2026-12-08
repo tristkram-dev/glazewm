@@ -39,6 +39,7 @@ pub(super) struct Slot {
 }
 
 enum Destination {
+  Solo(Option<wm_platform::Direction>),
   Root,
   Split(TilingContainer),
   Side,
@@ -129,15 +130,7 @@ impl DropPlan {
     let root: DirectionContainer = workspace.clone().into();
     let children = root.tiling_children().collect::<Vec<_>>();
     let Some(first) = children.first() else {
-      return Ok(Self::Tile(Slot {
-        workspace,
-        destination: Destination::Root,
-        axis: root.tiling_direction(),
-        index: 0,
-        shares: vec![1.0],
-        bounds: area,
-        gap: 0,
-      }));
+      return Ok(Self::Tile(Slot::solo(workspace, area, point)));
     };
     let bounds = workspace
       .workspace_rect_with_gap_config(&config.value.gaps.outer_gap)?;
@@ -183,7 +176,12 @@ impl DropPlan {
     {
       return Ok(Self::Tile(slot));
     }
-    let (axis, index, gap) = match drop_position(point, &rect) {
+    let target = if workspace.solo_side(child.id()).is_some() {
+      &area
+    } else {
+      &rect
+    };
+    let (axis, index, gap) = match drop_position(point, target) {
       DropPosition::Left => (TilingDirection::Horizontal, 0, gaps.0),
       DropPosition::Right => (TilingDirection::Horizontal, 1, gaps.0),
       DropPosition::Top => (TilingDirection::Vertical, 0, gaps.1),
@@ -316,6 +314,23 @@ fn slot_rect(
 }
 
 impl Slot {
+  fn solo(workspace: Workspace, area: Rect, point: &Point) -> Self {
+    let side = solo_target(point, &area);
+    let bounds = match &side {
+      Some(s) => crate::models::half_rect(&area, s),
+      None => area,
+    };
+    Self {
+      axis: workspace.tiling_direction(),
+      workspace,
+      destination: Destination::Solo(side),
+      index: 0,
+      shares: vec![1.0],
+      bounds,
+      gap: 0,
+    }
+  }
+
   /// A two-child split is flattened while dragging. Its detached parent
   /// still records the axis, but only the surviving neighbour is live.
   pub(super) fn cancelled_pair(window: &NonTilingWindow) -> Option<Self> {
@@ -379,7 +394,14 @@ impl Slot {
       );
     }
     tile.set_active_drag(None);
+    // Explicit mouse placement takes precedence over automatically
+    // filling the vacant half when a new application opens.
+    self.workspace.set_solo(None);
     let parent: Container = match self.destination {
+      Destination::Solo(side) => {
+        self.workspace.set_solo(side.map(|s| (window.id(), s)));
+        root
+      }
       Destination::Root => {
         self.workspace.set_tiling_direction(self.axis);
         root
@@ -491,6 +513,27 @@ fn drop_position(mouse_pos: &Point, rect: &Rect) -> DropPosition {
   }
 }
 
+/// The outer quarter selects a half. The centre restores the full tile.
+/// At corners use the same normalized diagonals as ordinary tile drops.
+fn solo_target(
+  point: &Point,
+  area: &Rect,
+) -> Option<wm_platform::Direction> {
+  use wm_platform::Direction;
+  let centre = area.center_point();
+  if (point.x - centre.x).abs() < area.width() / 4
+    && (point.y - centre.y).abs() < area.height() / 4
+  {
+    return None;
+  }
+  Some(match drop_position(point, area) {
+    DropPosition::Left => Direction::Left,
+    DropPosition::Right => Direction::Right,
+    DropPosition::Top => Direction::Up,
+    DropPosition::Bottom => Direction::Down,
+  })
+}
+
 /// Include the taskbar strip and a small margin inside the usable area.
 fn screen_edge(
   cursor: &Point,
@@ -512,6 +555,21 @@ fn screen_edge(
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn lone_tile_can_leave_each_half_empty_and_return_to_centre() {
+    use wm_platform::Direction::*;
+    let area = Rect::from_xy(-1000, 20, 1000, 800);
+    for (x, y, side, expected) in [
+      (-950, 420, Left, Rect::from_xy(-1000, 20, 500, 800)),
+      (-50, 420, Right, Rect::from_xy(-500, 20, 500, 800)),
+      (-500, 70, Up, Rect::from_xy(-1000, 20, 1000, 400)),
+      (-500, 770, Down, Rect::from_xy(-1000, 420, 1000, 400)),
+    ] {
+      assert_eq!(solo_target(&Point { x, y }, &area), Some(side.clone()));
+      assert_eq!(crate::models::half_rect(&area, &side), expected);
+    }
+    assert_eq!(solo_target(&Point { x: -500, y: 420 }, &area), None);
+  }
   #[test]
   fn unequal_tiles_and_gaps_choose_the_actual_neighbour() {
     let pick = |a, b, x, y| {

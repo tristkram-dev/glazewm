@@ -36,6 +36,11 @@ macro_rules! impl_position_getters_as_resizable {
           .context("Parent does not have a tiling direction.")?;
 
         let parent_rect = parent.to_rect()?;
+        if let DirectionContainer::Workspace(workspace) = &parent {
+          if let Some(side) = workspace.solo_side(self.id()) {
+            return Ok($crate::models::half_rect(&parent_rect, &side));
+          }
+        }
 
         let (horizontal_gap, vertical_gap) = self.inner_gaps()?;
         let inner_gap = match parent.tiling_direction() {

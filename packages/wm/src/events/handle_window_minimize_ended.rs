@@ -29,6 +29,30 @@ pub fn handle_window_minimize_ended(
         .prev_state()
         .unwrap_or(WindowState::default_from_config(&config.value));
 
+      #[cfg(target_os = "windows")]
+      let target_state =
+        if state.nearest_monitor(native_window).is_some_and(|monitor| {
+          native_window.frame().is_ok_and(|frame| {
+            crate::models::app_fullscreen(
+              native_window,
+              &frame,
+              &monitor.native_properties().bounds,
+            )
+          })
+        }) {
+          WindowState::Fullscreen(wm_common::FullscreenStateConfig {
+            maximized: native_window.is_maximized()?,
+            ..config
+              .value
+              .window_behavior
+              .state_defaults
+              .fullscreen
+              .clone()
+          })
+        } else {
+          target_state
+        };
+
       update_window_state(window.clone(), target_state, state, config)?;
     }
   }

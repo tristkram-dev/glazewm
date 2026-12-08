@@ -18,6 +18,31 @@ use crate::{
   wm_state::WmState,
 };
 
+/// Give new windows time to choose their initial video mode. Keep
+/// identifiers rather than handles so closed windows cannot be reused.
+pub fn finish_initial_placements(
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  let mut due = Vec::new();
+  state.initial_placements.retain(|(id, deadline)| {
+    if std::time::Instant::now() < *deadline {
+      return true;
+    }
+    due.push(*id);
+    false
+  });
+  for id in due {
+    if let Some(container) = state.container_by_id(id) {
+      state.pending_sync.queue_container_to_redraw(container);
+    }
+  }
+  if !state.is_paused && state.pending_sync.has_changes() {
+    platform_sync(state, config)?;
+  }
+  Ok(())
+}
+
 pub fn platform_sync(
   state: &mut WmState,
   config: &UserConfig,
@@ -285,9 +310,22 @@ fn redraw_containers(
       DisplayState::Showing | DisplayState::Shown
     );
 
-    if let Err(err) =
-      reposition_window(window, *hide_corner, &z_order, is_visible, config)
-    {
+    #[cfg(target_os = "windows")]
+    let preserve = state
+      .initial_placements
+      .iter()
+      .any(|(id, _)| *id == window.id())
+      || owns_screen(window, &monitor.native_properties().bounds);
+    #[cfg(not(target_os = "windows"))]
+    let preserve = false;
+    if let Err(err) = reposition_window(
+      window,
+      *hide_corner,
+      &z_order,
+      is_visible,
+      config,
+      preserve,
+    ) {
       tracing::warn!("Failed to set window position: {}", err);
     }
 
@@ -303,7 +341,7 @@ fn redraw_containers(
           _ => false,
         };
 
-      if is_transitioning_fullscreen {
+      if is_transitioning_fullscreen && !preserve {
         if let Err(err) = window.native().mark_fullscreen(matches!(
           window.state(),
           WindowState::Fullscreen(_)
@@ -335,6 +373,28 @@ fn redraw_containers(
   Ok(())
 }
 
+/// Recheck live geometry immediately before writing. The native resize
+/// event can still be queued. Explicitly returning a managed fullscreen
+/// window to tiling must remain possible.
+#[cfg(target_os = "windows")]
+fn owns_screen(window: &WindowContainer, bounds: &Rect) -> bool {
+  if window.state() == WindowState::Minimized
+    || window.active_drag().is_some()
+  {
+    return false;
+  }
+  let native = window.native();
+  if native.has_window_style(wm_platform::WS_CAPTION) {
+    return false;
+  }
+  let Ok(frame) = native.frame() else {
+    return false;
+  };
+  (matches!(window.state(), WindowState::Fullscreen(_))
+    || frame != window.native_properties().frame)
+    && crate::models::app_fullscreen(&native, &frame, bounds)
+}
+
 fn reposition_window(
   window: &WindowContainer,
   hide_corner: HideCorner,
@@ -343,6 +403,8 @@ fn reposition_window(
   z_order: &WindowZOrder,
   is_visible: bool,
   config: &UserConfig,
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  preserve: bool,
 ) -> anyhow::Result<()> {
   let rect = window
     .to_rect()?
@@ -382,6 +444,12 @@ fn reposition_window(
     ))?;
 
     return Ok(());
+  }
+
+  #[cfg(target_os = "windows")]
+  if preserve {
+    window.native().set_z_order(z_order)?;
+    return sync_visibility(window, is_visible, config);
   }
 
   if window.active_drag().is_some() {
@@ -457,17 +525,25 @@ fn reposition_window(
         }
       }
 
-      // Set visibility based on the hide method.
-      if config.value.general.hide_method == HideMethod::Cloak {
-        window.native().set_cloaked(!is_visible)?;
-      } else if is_visible {
-        window.native().show()?;
-      } else {
-        window.native().hide()?;
-      }
+      sync_visibility(window, is_visible, config)?;
     }
   }
+  Ok(())
+}
 
+#[cfg(target_os = "windows")]
+fn sync_visibility(
+  window: &WindowContainer,
+  is_visible: bool,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  if config.value.general.hide_method == HideMethod::Cloak {
+    window.native().set_cloaked(!is_visible)?;
+  } else if is_visible {
+    window.native().show()?;
+  } else {
+    window.native().hide()?;
+  }
   Ok(())
 }
 

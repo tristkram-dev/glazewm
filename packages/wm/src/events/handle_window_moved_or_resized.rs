@@ -243,6 +243,13 @@ pub fn handle_window_moved_or_resized(
         .context("No workspace.")?;
 
       let should_fullscreen = window.should_fullscreen(&workspace)?;
+      #[cfg(target_os = "windows")]
+      let should_fullscreen = should_fullscreen
+        || crate::models::app_fullscreen(
+          native_window,
+          &frame_position,
+          &nearest_monitor.native_properties().bounds,
+        );
 
       match window.state() {
         // Override the fullscreen check for when an app self-exits

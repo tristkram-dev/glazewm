@@ -35,6 +35,7 @@ pub struct WmState {
   pub dispatcher: Dispatcher,
 
   pub pending_sync: PendingSync,
+  pub initial_placements: Vec<(Uuid, Instant)>,
   pub preview_window: Option<WindowContainer>,
   pub preview_rect: Option<Rect>,
   /// Valid only until the next platform event, command or cleanup.
@@ -91,6 +92,7 @@ impl WmState {
       root_container: RootContainer::new(),
       dispatcher,
       pending_sync: PendingSync::default(),
+      initial_placements: Vec::new(),
       preview_window: None,
       preview_rect: None,
       preview_point: None,

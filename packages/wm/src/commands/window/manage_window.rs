@@ -29,6 +29,8 @@ pub fn manage_window(
     return Ok(());
   };
 
+  #[cfg(target_os = "windows")]
+  let newly_shown = target_parent.is_none();
   // Create the window instance. This may fail if the window handle has
   // already been destroyed.
   let window = try_warn!(create_window(
@@ -53,6 +55,30 @@ pub fn manage_window(
 
   if let Some(window) = updated_window {
     info!("New window managed: {window}");
+
+    // A game may show a small popup before switching video modes.
+    #[cfg(target_os = "windows")]
+    {
+      use wm_platform::{NativeWindowWindowsExt, WS_CAPTION};
+      if newly_shown
+        && matches!(
+          window.state(),
+          WindowState::Tiling | WindowState::Floating(_)
+        )
+      {
+        // A framed launcher can switch to a popup just after ShowWindow.
+        // Give ordinary desktop windows a much shorter grace period.
+        let ms = if window.native().has_window_style(WS_CAPTION) {
+          120
+        } else {
+          500
+        };
+        state.initial_placements.push((
+          window.id(),
+          std::time::Instant::now() + std::time::Duration::from_millis(ms),
+        ));
+      }
+    }
 
     state.emit_event(WmEvent::WindowManaged {
       managed_window: window.to_dto()?,
@@ -166,13 +192,22 @@ fn create_window(
     .context("No nearest workspace.")?;
 
   let gaps_config = config.value.gaps.clone();
-  let window_state =
-    window_state_to_create(&native_properties, &nearest_monitor, config)?;
+  let window_state = window_state_to_create(
+    &native_window,
+    &native_properties,
+    &nearest_monitor,
+    config,
+  )?;
 
   // Attach the new window as the first child of the target parent (if
   // provided), otherwise, add as a sibling of the focused container.
   let (target_parent, target_index) = match target_parent {
     Some(parent) => (parent, 0),
+    #[cfg(target_os = "windows")]
+    None if matches!(window_state, WindowState::Fullscreen(_)) => (
+      nearest_workspace.clone().into(),
+      nearest_workspace.child_count(),
+    ),
     None => insertion_target(&window_state, state)?,
   };
 
@@ -261,14 +296,35 @@ fn create_window(
 
 /// Gets the initial state for a window based on its native state.
 ///
-/// Note that maximized windows are initialized as tiling.
+/// Ordinary maximized desktop windows still follow the tiling policy.
 fn window_state_to_create(
+  #[cfg_attr(not(target_os="windows"),allow(unused_variables))]
+  native:&NativeWindow,
   native_properties: &NativeWindowProperties,
   nearest_monitor: &Monitor,
   config: &UserConfig,
 ) -> anyhow::Result<WindowState> {
   if native_properties.is_minimized {
     return Ok(WindowState::Minimized);
+  }
+
+  #[cfg(target_os = "windows")]
+  if crate::models::app_fullscreen(
+    native,
+    &native_properties.frame,
+    &nearest_monitor.native_properties().bounds,
+  ) {
+    return Ok(WindowState::Fullscreen(
+      wm_common::FullscreenStateConfig {
+        maximized: native_properties.is_maximized,
+        ..config
+          .value
+          .window_behavior
+          .state_defaults
+          .fullscreen
+          .clone()
+      },
+    ));
   }
 
   let nearest_workspace = nearest_monitor

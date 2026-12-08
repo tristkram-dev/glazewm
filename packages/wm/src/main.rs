@@ -181,6 +181,10 @@ async fn start_wm(
   preview_tick
     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
   let mut cleanup_interval = tokio::time::interval(Duration::from_secs(5));
+  let mut placement_tick =
+    tokio::time::interval(Duration::from_millis(50));
+  placement_tick
+    .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
   loop {
     let res = tokio::select! {
@@ -215,6 +219,9 @@ async fn start_wm(
       _ = preview_tick.tick(), if wm.state.preview_window.is_some() => {
         events::refresh_drop_preview(&mut wm.state, &config);
         Ok(())
+      },
+      _ = placement_tick.tick(), if !wm.state.initial_placements.is_empty() => {
+        commands::general::finish_initial_placements(&mut wm.state,&config)
       },
       _ = cleanup_interval.tick() => {
         if wm.state.is_paused {

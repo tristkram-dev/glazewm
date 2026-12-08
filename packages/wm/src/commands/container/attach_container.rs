@@ -18,7 +18,14 @@ pub fn attach_container(
     bail!("Cannot attach an already attached container.");
   }
 
-  if let Some(target_index) = target_index {
+  let vacant = if child.as_tiling_container().is_ok() {
+    target_parent
+      .as_workspace()
+      .and_then(crate::models::Workspace::vacant_index)
+  } else {
+    None
+  };
+  if let Some(target_index) = vacant.or(target_index) {
     // Ensure target index is within the bounds of the parent's children.
     let target_index = target_index.clamp(0, target_parent.child_count());
 

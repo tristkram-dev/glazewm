@@ -9,7 +9,7 @@ use uuid::Uuid;
 use wm_common::{
   ContainerDto, GapsConfig, TilingDirection, WorkspaceConfig, WorkspaceDto,
 };
-use wm_platform::{Rect, RectDelta};
+use wm_platform::{Direction, Rect, RectDelta};
 
 use crate::{
   impl_common_getters, impl_container_debug,
@@ -32,9 +32,49 @@ struct WorkspaceInner {
   config: WorkspaceConfig,
   gaps_config: GapsConfig,
   tiling_direction: TilingDirection,
+  solo: Option<(Uuid, Direction)>,
+}
+
+/// Keep the workspace itself full-sized for hit testing and fullscreen.
+pub fn half_rect(area: &Rect, side: &Direction) -> Rect {
+  let mut rect = area.clone();
+  let centre = area.center_point();
+  match side {
+    Direction::Left => rect.right = centre.x,
+    Direction::Right => rect.left = centre.x,
+    Direction::Up => rect.bottom = centre.y,
+    Direction::Down => rect.top = centre.y,
+  }
+  rect
 }
 
 impl Workspace {
+  pub fn set_solo(&self, solo: Option<(Uuid, Direction)>) {
+    self.0.borrow_mut().solo = solo;
+  }
+
+  pub fn solo_side(&self, id: Uuid) -> Option<Direction> {
+    let (owner, side) = self.0.borrow().solo.clone()?;
+    (owner == id && self.tiling_children().nth(1).is_none())
+      .then_some(side)
+  }
+
+  /// When a second tile opens, fill the unused half.
+  pub fn vacant_index(&self) -> Option<usize> {
+    let existing = self.tiling_children().next()?;
+    let side = self.solo_side(existing.id())?;
+    // Keep the preference dormant while there are multiple tiles. This
+    // also survives a temporary attachment before an ignore rule runs.
+    self.set_tiling_direction(match side {
+      Direction::Left | Direction::Right => TilingDirection::Horizontal,
+      Direction::Up | Direction::Down => TilingDirection::Vertical,
+    });
+    Some(
+      existing.index()
+        + usize::from(matches!(side, Direction::Left | Direction::Up)),
+    )
+  }
+
   pub fn new(
     config: WorkspaceConfig,
     gaps_config: GapsConfig,
@@ -48,6 +88,7 @@ impl Workspace {
       config,
       gaps_config,
       tiling_direction,
+      solo: None,
     };
 
     Self(Rc::new(RefCell::new(workspace)))
