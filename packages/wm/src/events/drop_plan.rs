@@ -1,3 +1,5 @@
+mod zones;
+
 use anyhow::Context;
 use wm_common::{TilingDirection, WmEvent};
 use wm_platform::{Point, Rect};
@@ -40,6 +42,7 @@ enum Destination {
   Existing(DirectionContainer),
   Split(TilingContainer),
   Side,
+  Zone(zones::Zone),
 }
 
 /// Follow the nearest branch even when the cursor is over an inner gap.
@@ -84,13 +87,29 @@ impl DropPlan {
     if edge == Some(DropPosition::Top) {
       return Ok(Self::Maximize(monitor.native_properties().working_area));
     }
+    Self::place(window, workspace, &point, &area, edge.as_ref(), config)
+  }
+
+  fn place(
+    window: &NonTilingWindow,
+    workspace: Workspace,
+    point: &Point,
+    area: &Rect,
+    edge: Option<&DropPosition>,
+    config: &UserConfig,
+  ) -> anyhow::Result<Self> {
     let root: DirectionContainer = workspace.clone().into();
     let side =
       matches!(edge, Some(DropPosition::Left | DropPosition::Right));
+    if !side {
+      if let Some(slot) = zones::plan(&workspace, point, area, config)? {
+        return Ok(Self::Tile(slot));
+      }
+    }
     let (parent, nearest) = if side {
       (root.clone(), None)
     } else {
-      nearest_tile(root.clone(), &point)?
+      nearest_tile(root.clone(), point)?
     };
     let children = parent.tiling_children().collect::<Vec<_>>();
     let mut bounds = parent.to_rect()?;
@@ -110,7 +129,7 @@ impl DropPlan {
         weights = vec![1.0];
       }
       axis = TilingDirection::Horizontal;
-      index = if edge == Some(DropPosition::Left) {
+      index = if edge == Some(&DropPosition::Left) {
         0
       } else {
         weights.len()
@@ -118,7 +137,7 @@ impl DropPlan {
       destination = Destination::Side;
     } else if let Some(child) = nearest {
       let rect = child.to_rect()?;
-      let position = drop_position(&point, &rect);
+      let position = drop_position(point, &rect);
       let after = usize::from(matches!(
         position,
         DropPosition::Bottom | DropPosition::Right
@@ -217,7 +236,6 @@ fn insert_shares(
 }
 
 /// Use the same per-child pixel rounding as `PositionGetters`.
-#[cfg(any(target_os = "windows", test))]
 fn slot_rect(
   bounds: &Rect,
   axis: &TilingDirection,
@@ -266,6 +284,7 @@ impl Slot {
         wrap_in_split_container(&split, &parent, &[child])?;
         split.into()
       }
+      Destination::Zone(zone) => zone.prepare(&self.workspace, config)?,
       Destination::Side => {
         if self.workspace.tiling_direction() == TilingDirection::Vertical {
           let children =
