@@ -1,5 +1,5 @@
 use anyhow::Context;
-use wm_common::TilingDirection::{Horizontal, Vertical};
+use wm_common::TilingDirection::{self, Horizontal, Vertical};
 use wm_platform::{Point, Rect};
 
 use super::{slot_rect, Destination, Slot};
@@ -12,57 +12,75 @@ use crate::{
   user_config::UserConfig,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(super) enum Zone {
-  Row { bottom: bool },
+  Half { axis: TilingDirection, after: bool },
   Centre,
   Corner { right: bool, bottom: bool },
 }
 
 /// The physical edge actions have already taken priority. Count only the
 /// tiles left behind when the dragged window became temporarily floating.
-fn zone_at(point: &Point, area: &Rect, remaining: usize) -> Option<Zone> {
-  let third = |p: i32, start: i32, length: i32| {
-    ((i64::from(p) - i64::from(start)) * 3 / i64::from(length.max(1)))
-      .clamp(0, 2)
-  };
-  let x = third(point.x, area.left, area.width());
-  let y = third(point.y, area.top, area.height());
-  match (x, y, remaining) {
-    (_, _, 0) => None,
-    (1, 0 | 2, _) => Some(Zone::Row { bottom: y == 2 }),
-    (1, 1, 2..) => Some(Zone::Centre),
-    (0 | 2, 0 | 2, 2) => Some(Zone::Corner {
-      right: x == 2,
-      bottom: y == 2,
-    }),
-    _ => None,
+fn zone_at(
+  point: &Point,
+  area: &Rect,
+  tile: &Rect,
+  remaining: usize,
+) -> Option<Zone> {
+  if remaining == 0 {
+    return None;
+  }
+  // Reserve small, symmetric targets for whole-screen arrangements.
+  // The rest of every tile belongs to its own four-way split.
+  let centre = area.center_point();
+  let dx = point.x - centre.x;
+  let dy = point.y - centre.y;
+  let radius = (area.width().min(area.height()) / 25).clamp(16, 64);
+  // Keep the quarter points reachable even in deeply nested tiles.
+  let row_band = (2 * radius).min(tile.height() / 6);
+  let column_band = (2 * radius).min(tile.width() / 6);
+  let radius = radius.min(tile.width() / 10).min(tile.height() / 10);
+  let near_top_or_bottom = dy.abs() >= area.height() / 2 - row_band;
+  let near_side = dx.abs() >= area.width() / 2 - column_band;
+  let middle_x = dx.abs() <= area.width() / 6;
+  let middle_y = dy.abs() <= area.height() / 6;
+  if near_top_or_bottom && middle_x {
+    Some(Zone::Half {
+      axis: Vertical,
+      after: dy > 0,
+    })
+  } else if near_side && middle_y {
+    Some(Zone::Half {
+      axis: Horizontal,
+      after: dx > 0,
+    })
+  } else if remaining >= 2 && dx.abs() <= radius && dy.abs() <= radius {
+    Some(Zone::Centre)
+  } else if remaining == 2 && near_top_or_bottom && !middle_x {
+    Some(Zone::Corner {
+      right: dx > 0,
+      bottom: dy > 0,
+    })
+  } else {
+    None
   }
 }
 
-/// Describe the final slot without changing the tree while hovering.
 pub(super) fn plan(
   workspace: &Workspace,
   point: &Point,
   area: &Rect,
-  config: &UserConfig,
-) -> anyhow::Result<Option<Slot>> {
+  tile: &Rect,
+  bounds: &Rect,
+  gaps: (i32, i32),
+) -> Option<Slot> {
   let remaining = workspace
     .descendants()
     .filter(Container::is_tiling_window)
     .take(3)
     .count();
-  let Some(zone) = zone_at(point, area, remaining) else {
-    return Ok(None);
-  };
-  let gaps = workspace
-    .tiling_children()
-    .next()
-    .context("Missing neighbouring tile.")?
-    .inner_gaps()?;
-  let bounds = workspace
-    .workspace_rect_with_gap_config(&config.value.gaps.outer_gap)?;
-  Ok(Some(zone.slot(workspace, &bounds, gaps)))
+  zone_at(point, area, tile, remaining)
+    .map(|zone| zone.slot(workspace, bounds, gaps))
 }
 
 impl Zone {
@@ -73,13 +91,13 @@ impl Zone {
     gaps: (i32, i32),
   ) -> Slot {
     let halves = vec![0.5, 0.5];
-    let (axis, index, shares, bounds, gap) = match self {
-      Self::Row { bottom } => (
-        Vertical,
-        usize::from(bottom),
+    let (axis, index, shares, bounds, gap) = match &self {
+      Self::Half { axis, after } => (
+        axis.clone(),
+        usize::from(*after),
         halves,
         bounds.clone(),
-        gaps.1,
+        if *axis == Horizontal { gaps.0 } else { gaps.1 },
       ),
       Self::Centre => {
         (Horizontal, 1, vec![1.0 / 3.0; 3], bounds.clone(), gaps.0)
@@ -90,9 +108,9 @@ impl Zone {
           &Horizontal,
           gaps.0,
           &halves,
-          usize::from(right),
+          usize::from(*right),
         );
-        (Vertical, usize::from(bottom), halves, column, gaps.1)
+        (Vertical, usize::from(*bottom), halves, column, gaps.1)
       }
     };
     Slot {
@@ -147,17 +165,17 @@ impl Zone {
         Ok(split.into())
       };
     match self {
-      Self::Row { .. } => {
+      Self::Half { axis, .. } => {
         if children.len() > 1 {
           // Keep larger layouts intact in the opposite half.
           let direction = if pair {
-            Horizontal
+            axis.inverse()
           } else {
             workspace.tiling_direction()
           };
           group(direction, &children)?;
         }
-        workspace.set_tiling_direction(Vertical);
+        workspace.set_tiling_direction(axis);
       }
       Self::Centre => {
         let (left, right) = children.split_at(children.len().div_ceil(2));
@@ -185,40 +203,104 @@ mod tests {
   use super::*;
 
   #[test]
-  fn centre_strip_selects_rows_or_column_on_offset_monitor() {
+  fn compact_targets_on_offset_monitor() {
     let area = Rect::from_xy(-1900, 60, 1800, 900);
-    let at = |x, y| zone_at(&Point { x, y }, &area, 2);
-    assert_eq!(at(-1000, 180), Some(Zone::Row { bottom: false }));
-    assert_eq!(at(-1000, 359), Some(Zone::Row { bottom: false }));
-    assert_eq!(at(-1000, 360), Some(Zone::Centre));
-    assert_eq!(at(-1000, 659), Some(Zone::Centre));
-    assert_eq!(at(-1000, 660), Some(Zone::Row { bottom: true }));
-    assert_eq!(at(-1000, 510), Some(Zone::Centre));
-    assert_eq!(at(-1000, 850), Some(Zone::Row { bottom: true }));
+    let at = |x, y| zone_at(&Point { x, y }, &area, &area, 2);
     assert_eq!(
-      at(-1600, 850),
+      at(-1000, 100),
+      Some(Zone::Half {
+        axis: Vertical,
+        after: false
+      })
+    );
+    assert_eq!(
+      at(-1000, 920),
+      Some(Zone::Half {
+        axis: Vertical,
+        after: true
+      })
+    );
+    assert_eq!(
+      at(-1860, 510),
+      Some(Zone::Half {
+        axis: Horizontal,
+        after: false
+      })
+    );
+    assert_eq!(
+      at(-140, 510),
+      Some(Zone::Half {
+        axis: Horizontal,
+        after: true
+      })
+    );
+    assert_eq!(at(-1000, 510), Some(Zone::Centre));
+    assert_eq!(
+      at(-1600, 920),
       Some(Zone::Corner {
         right: false,
         bottom: true
       })
     );
     assert_eq!(
-      at(-400, 180),
+      at(-400, 100),
       Some(Zone::Corner {
         right: true,
         bottom: false
       })
     );
-    assert_eq!(at(-1600, 510), None);
+    assert_eq!(
+      at(-1000, 132),
+      Some(Zone::Half {
+        axis: Vertical,
+        after: false
+      })
+    );
+    assert_eq!(at(-1000, 133), None);
   }
 
   #[test]
+  fn each_quarter_keeps_all_four_local_targets() {
+    let area = Rect::from_xy(0, 0, 1600, 900);
+    for x in [0, 800] {
+      for y in [0, 450] {
+        for (u, v) in [(200, 225), (600, 225), (400, 112), (400, 338)] {
+          for remaining in [1, 2, 3, 4] {
+            assert_eq!(
+              zone_at(
+                &Point { x: x + u, y: y + v },
+                &area,
+                &Rect::from_xy(x, y, 800, 450),
+                remaining
+              ),
+              None
+            );
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn shallow_top_tile_still_has_a_local_top_half() {
+    let area = Rect::from_xy(0, 0, 1600, 900);
+    let tile = Rect::from_xy(600, 0, 400, 160);
+    assert_eq!(zone_at(&Point { x: 800, y: 40 }, &area, &tile, 4), None);
+    assert_eq!(
+      zone_at(&Point { x: 800, y: 20 }, &area, &tile, 4),
+      Some(Zone::Half {
+        axis: Vertical,
+        after: false
+      })
+    );
+  }
+  #[test]
   fn keep_local_drops_when_there_is_no_three_window_corner() {
     let area = Rect::from_xy(0, 0, 1200, 900);
-    let corner = Point { x: 180, y: 780 };
-    assert_eq!(zone_at(&corner, &area, 1), None);
-    assert_eq!(zone_at(&corner, &area, 3), None);
-    assert_eq!(zone_at(&Point { x: 600, y: 450 }, &area, 1), None);
-    assert_eq!(zone_at(&Point { x: 600, y: 800 }, &area, 0), None);
+    let corner = Point { x: 180, y: 850 };
+    assert_eq!(zone_at(&corner, &area, &area, 1), None);
+    assert_eq!(zone_at(&corner, &area, &area, 3), None);
+    assert_eq!(zone_at(&Point { x: 600, y: 450 }, &area, &area, 1), None);
+    assert_eq!(zone_at(&Point { x: 600, y: 850 }, &area, &area, 0), None);
   }
 }

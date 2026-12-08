@@ -39,7 +39,7 @@ pub(super) struct Slot {
 }
 
 enum Destination {
-  Existing(DirectionContainer),
+  Root,
   Split(TilingContainer),
   Side,
   Zone(zones::Zone),
@@ -49,7 +49,7 @@ enum Destination {
 fn nearest_tile(
   mut parent: DirectionContainer,
   point: &Point,
-) -> anyhow::Result<(DirectionContainer, Option<TilingContainer>)> {
+) -> anyhow::Result<Option<TilingContainer>> {
   loop {
     let mut best = None;
     for child in parent.tiling_children() {
@@ -62,7 +62,7 @@ fn nearest_tile(
       Some((_, TilingContainer::Split(split))) => {
         parent = split.into();
       }
-      other => return Ok((parent, other.map(|(_, child)| child))),
+      other => return Ok(other.map(|(_, child)| child)),
     }
   }
 }
@@ -87,105 +87,85 @@ impl DropPlan {
     if edge == Some(DropPosition::Top) {
       return Ok(Self::Maximize(monitor.native_properties().working_area));
     }
-    Self::place(window, workspace, &point, &area, edge.as_ref(), config)
-  }
-
-  fn place(
-    window: &NonTilingWindow,
-    workspace: Workspace,
-    point: &Point,
-    area: &Rect,
-    edge: Option<&DropPosition>,
-    config: &UserConfig,
-  ) -> anyhow::Result<Self> {
     let root: DirectionContainer = workspace.clone().into();
-    let side =
-      matches!(edge, Some(DropPosition::Left | DropPosition::Right));
-    if !side {
-      if let Some(slot) = zones::plan(&workspace, point, area, config)? {
-        return Ok(Self::Tile(slot));
-      }
-    }
-    let (parent, nearest) = if side {
-      (root.clone(), None)
-    } else {
-      nearest_tile(root.clone(), point)?
+    let children = root.tiling_children().collect::<Vec<_>>();
+    let Some(first) = children.first() else {
+      return Ok(Self::Tile(Slot {
+        workspace,
+        destination: Destination::Root,
+        axis: root.tiling_direction(),
+        index: 0,
+        shares: vec![1.0],
+        bounds: area,
+        gap: 0,
+      }));
     };
-    let children = parent.tiling_children().collect::<Vec<_>>();
-    let mut bounds = parent.to_rect()?;
-    let mut axis = parent.tiling_direction();
-    let mut destination = Destination::Existing(parent.clone());
-    let mut index = 0;
-    let mut weights = children
-      .iter()
-      .map(TilingSizeGetters::tiling_size)
-      .collect::<Vec<_>>();
-    if parent == root && !children.is_empty() {
-      bounds = workspace
-        .workspace_rect_with_gap_config(&config.value.gaps.outer_gap)?;
-    }
-    if side {
-      if axis == TilingDirection::Vertical && !children.is_empty() {
-        weights = vec![1.0];
-      }
-      axis = TilingDirection::Horizontal;
-      index = if edge == Some(&DropPosition::Left) {
+    let bounds = workspace
+      .workspace_rect_with_gap_config(&config.value.gaps.outer_gap)?;
+    let gaps = first.inner_gaps()?;
+    if let Some(side) = edge {
+      // The outermost side still inserts alongside the whole layout.
+      let weights = if root.tiling_direction() == TilingDirection::Vertical
+      {
+        vec![1.0]
+      } else {
+        children
+          .iter()
+          .map(TilingSizeGetters::tiling_size)
+          .collect()
+      };
+      let index = if side == DropPosition::Left {
         0
       } else {
         weights.len()
       };
-      destination = Destination::Side;
-    } else if let Some(child) = nearest {
-      let rect = child.to_rect()?;
-      let position = drop_position(point, &rect);
-      let after = usize::from(matches!(
-        position,
-        DropPosition::Bottom | DropPosition::Right
-      ));
-      let horizontal =
-        matches!(position, DropPosition::Left | DropPosition::Right);
-      if horizontal == (axis == TilingDirection::Horizontal) {
-        index = children
-          .iter()
-          .position(|c| c.id() == child.id())
-          .context("Missing drop neighbour.")?
-          + after;
-      } else {
-        // A split keeps the parent's tile count, including single-tile
-        // gaps.
-        bounds = rect;
-        axis = axis.inverse();
-        weights = vec![1.0];
-        index = after;
-        destination = Destination::Split(child);
-      }
+      let previous = window.insertion_target().filter(|old| {
+        root.tiling_direction() == TilingDirection::Horizontal
+          && old.target_parent.id() == root.id()
+          && old.prev_sibling_count == weights.len()
+      });
+      return Ok(Self::Tile(Slot {
+        workspace,
+        destination: Destination::Side,
+        axis: TilingDirection::Horizontal,
+        index,
+        shares: insert_shares(
+          weights,
+          index,
+          previous.map(|old| old.prev_tiling_size),
+        ),
+        bounds,
+        gap: gaps.0,
+      }));
     }
-    let gap = if let Some(child) = children.first() {
-      let gaps = child.inner_gaps()?;
-      if axis == TilingDirection::Horizontal {
-        gaps.0
-      } else {
-        gaps.1
-      }
-    } else {
-      0
+    let child =
+      nearest_tile(root, &point)?.context("Missing drop neighbour.")?;
+    let rect = child.to_rect()?;
+    if let Some(slot) =
+      zones::plan(&workspace, &point, &area, &rect, &bounds, gaps)
+    {
+      return Ok(Self::Tile(slot));
+    }
+    let (axis, index, gap) = match drop_position(&point, &rect) {
+      DropPosition::Left => (TilingDirection::Horizontal, 0, gaps.0),
+      DropPosition::Right => (TilingDirection::Horizontal, 1, gaps.0),
+      DropPosition::Top => (TilingDirection::Vertical, 0, gaps.1),
+      DropPosition::Bottom => (TilingDirection::Vertical, 1, gaps.1),
     };
-    let previous = window.insertion_target().filter(|old| {
-      matches!(destination, Destination::Existing(_))
-        && old.target_parent.id() == parent.id()
-        && old.prev_sibling_count == weights.len()
-    });
-    let shares = insert_shares(
-      weights,
-      index,
-      previous.map(|old| old.prev_tiling_size),
-    );
+    // Even a parallel split belongs to this leaf. Inserting into its
+    // parent would take space from unrelated siblings.
+    let (destination, bounds) =
+      if children.len() == 1 && children[0].id() == child.id() {
+        (Destination::Root, bounds)
+      } else {
+        (Destination::Split(child), rect)
+      };
     Ok(Self::Tile(Slot {
       workspace,
       destination,
       axis,
       index,
-      shares,
+      shares: vec![0.5; 2],
       bounds,
       gap,
     }))
@@ -276,7 +256,10 @@ impl Slot {
     let focused = window.has_focus(None);
     let source = window.workspace().context("Missing drag workspace.")?;
     let parent: Container = match self.destination {
-      Destination::Existing(parent) => parent.into(),
+      Destination::Root => {
+        self.workspace.set_tiling_direction(self.axis);
+        root
+      }
       Destination::Split(child) => {
         let parent = child.parent().context("Detached drop target.")?;
         let split =
@@ -352,19 +335,26 @@ enum DropPosition {
 /// This approach divides the window rect into an "X", creating four
 /// triangular quadrants, to determine which side the cursor is closest to.
 fn drop_position(mouse_pos: &Point, rect: &Rect) -> DropPosition {
-  let delta_x = mouse_pos.x - rect.center_point().x;
-  let delta_y = mouse_pos.y - rect.center_point().y;
-
-  if delta_x.abs() > delta_y.abs() {
+  // Compare distances as fractions of each dimension. Pixel distances
+  // make the short sides of a wide or tall tile dominate the gesture.
+  let dx = 2 * i64::from(mouse_pos.x)
+    - i64::from(rect.left)
+    - i64::from(rect.right);
+  let dy = 2 * i64::from(mouse_pos.y)
+    - i64::from(rect.top)
+    - i64::from(rect.bottom);
+  if dx.abs() * i64::from(rect.height())
+    > dy.abs() * i64::from(rect.width())
+  {
     // Window is in the left or right triangle.
-    if delta_x > 0 {
+    if dx > 0 {
       DropPosition::Right
     } else {
       DropPosition::Left
     }
   } else {
     // Window is in the top or bottom triangle.
-    if delta_y > 0 {
+    if dy > 0 {
       DropPosition::Bottom
     } else {
       DropPosition::Top
@@ -393,6 +383,29 @@ fn screen_edge(
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn same_four_targets_in_wide_and_tall_tiles() {
+    for (w, h) in [(1600, 200), (200, 1600), (800, 800)] {
+      let rect = Rect::from_xy(-1800, 80, w, h);
+      for (x, y, side) in [
+        (2, 4, DropPosition::Left),
+        (8, 6, DropPosition::Right),
+        (4, 2, DropPosition::Top),
+        (6, 8, DropPosition::Bottom),
+      ] {
+        assert_eq!(
+          drop_position(
+            &Point {
+              x: rect.left + w * x / 10,
+              y: rect.top + h * y / 10
+            },
+            &rect
+          ),
+          side
+        );
+      }
+    }
+  }
   #[test]
   fn preview_preserves_unequal_columns_and_gaps() {
     let shares = insert_shares(vec![0.5, 0.5], 1, Some(0.4));
