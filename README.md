@@ -1,3 +1,17 @@
+## Personal Windows fork of [GlazeWM](https://github.com/glzr-io/glazewm)
+
+GlazeWM is the work of the [upstream maintainers and contributors](https://github.com/glzr-io/glazewm/graphs/contributors). For official downloads and support, start with [the original project](https://github.com/glzr-io/glazewm).
+
+I wanted to arrange windows with the mouse on my Windows desktop. In this fork I can preview a drop, split a tile on any side, and drag a divider without shrinking unrelated windows.
+
+I built these changes with substantial help from OpenAI Codex. I test them on my own desktop, but I don't yet feel confident reviewing and supporting them across all the setups GlazeWM supports. That's why I'm keeping them in a personal fork instead of asking the maintainers to merge them. If you run into a problem here, please check whether it also happens in the official build before reporting it upstream.
+
+Based on [GlazeWM v3.10.1](https://github.com/glzr-io/glazewm/tree/v3.10.1). Modified by tristkram-dev in December 2026 under the [GPL v3](LICENSE.md). [View the fork changes](https://github.com/tristkram-dev/glazewm/compare/v3.10.1...fix/mouse-tiling).
+
+The original README follows. Its installation instructions and release links refer to upstream GlazeWM.
+
+---
+
 <div align="center">
 
 > V3 is finally out - check out the changelog [here](https://github.com/glzr-io/GlazeWM/releases) 🔥
