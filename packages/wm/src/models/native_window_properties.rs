@@ -8,24 +8,35 @@ pub fn app_fullscreen(
   frame: &Rect,
   monitor: &Rect,
 ) -> bool {
-  covers_monitor(
+  fullscreen_bounds(
     frame,
     monitor,
     !native.has_window_style(wm_platform::WS_CAPTION),
+    || native.frame_with_shadows().ok(),
   )
 }
 
 #[cfg(target_os = "windows")]
-fn covers_monitor(frame: &Rect, monitor: &Rect, borderless: bool) -> bool {
+fn fullscreen_bounds(
+  frame: &Rect,
+  monitor: &Rect,
+  borderless: bool,
+  outer: impl FnOnce() -> Option<Rect>,
+) -> bool {
+  if !borderless {
+    return false;
+  }
   // Allow one pixel of DWM rounding and the invisible overhang of a
   // maximized popup. Exclude windows spanning several displays.
   let close = |a: i32, b: i32| a.abs_diff(b) <= 32;
-  borderless
-    && frame.contains_rect(&monitor.inset(1))
+  let covers = frame.contains_rect(&monitor.inset(1))
     && close(frame.left, monitor.left)
     && close(frame.right, monitor.right)
     && close(frame.top, monitor.top)
-    && close(frame.bottom, monitor.bottom)
+    && close(frame.bottom, monitor.bottom);
+  // DWM can still report the previous frame during a video mode change.
+  // Only accept an exact Win32 match as independent evidence.
+  covers || outer().as_ref() == Some(monitor)
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +75,32 @@ impl TryFrom<&NativeWindow> for NativeWindowProperties {
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
   use super::*;
+
+  fn covers_monitor(
+    frame: &Rect,
+    monitor: &Rect,
+    borderless: bool,
+  ) -> bool {
+    fullscreen_bounds(frame, monitor, borderless, || None)
+  }
+
+  #[test]
+  fn stale_compositor_frame_requires_exact_native_bounds() {
+    let screen = Rect::from_xy(0, 0, 2560, 1440);
+    let stale = Rect::from_xy(2, 0, 2494, 1422);
+    assert!(fullscreen_bounds(&stale, &screen, true, || Some(
+      screen.clone()
+    )));
+    assert!(!fullscreen_bounds(&stale, &screen, true, || Some(
+      screen.inset(2)
+    )));
+    assert!(!fullscreen_bounds(&stale, &screen, false, || Some(
+      screen.clone()
+    )));
+    assert!(fullscreen_bounds(&screen, &screen, true, || panic!(
+      "unnecessary second query"
+    )));
+  }
   #[test]
   fn distinguish_monitor_from_work_area_and_normal_maximize() {
     let screen = Rect::from_xy(0, 0, 2560, 1440);

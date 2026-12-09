@@ -34,6 +34,21 @@ pub fn finish_initial_placements(
   });
   for id in due {
     if let Some(container) = state.container_by_id(id) {
+      #[cfg(target_os = "windows")]
+      if let Ok(window) = container.as_window_container() {
+        use crate::commands::window::{
+          current_app_fullscreen, update_window_state,
+        };
+        // Respect a manual state change or drag during startup.
+        if awaiting_initial_mode(&window) {
+          let target =
+            current_app_fullscreen(&window.native(), state, config);
+          if let Some(target) = target {
+            update_window_state(window, target, state, config)?;
+            continue;
+          }
+        }
+      }
       state.pending_sync.queue_container_to_redraw(container);
     }
   }
@@ -245,14 +260,35 @@ fn redraw_containers(
       .map(|(_, hide_corner)| hide_corner)
       .context("Monitor not found in hide corner map.")?;
 
+    #[cfg(target_os = "windows")]
+    let initializing = state
+      .initial_placements
+      .iter()
+      .any(|(id, _)| *id == window.id())
+      && awaiting_initial_mode(window);
+    #[cfg(target_os = "windows")]
+    let preserve = initializing
+      || owns_screen(window, &monitor.native_properties().bounds);
+    #[cfg(not(target_os = "windows"))]
+    let preserve = false;
+
+    // Even a size-preserving z-order update calls SetWindowPos twice.
+    // Leave visible native fullscreen and initializing windows alone.
+    #[cfg(target_os = "windows")]
+    if preserve
+      && can_leave_visible(
+        &window.display_state(),
+        workspace.is_displayed(),
+        window.state().shown_on_top()
+          || state.pending_sync.unpin.contains(&window.id()),
+      )
+    {
+      continue;
+    }
+
     // Whether the window should be shown above all other windows.
     let z_order = match window.state() {
-      WindowState::Floating(config) if config.shown_on_top => {
-        WindowZOrder::TopMost
-      }
-      WindowState::Fullscreen(config) if config.shown_on_top => {
-        WindowZOrder::TopMost
-      }
+      s if s.shown_on_top() => WindowZOrder::TopMost,
       _ if should_bring_to_front => {
         let focused_descendant = workspace
           .descendant_focus_order()
@@ -310,14 +346,6 @@ fn redraw_containers(
       DisplayState::Showing | DisplayState::Shown
     );
 
-    #[cfg(target_os = "windows")]
-    let preserve = state
-      .initial_placements
-      .iter()
-      .any(|(id, _)| *id == window.id())
-      || owns_screen(window, &monitor.native_properties().bounds);
-    #[cfg(not(target_os = "windows"))]
-    let preserve = false;
     if let Err(err) = reposition_window(
       window,
       *hide_corner,
@@ -373,7 +401,37 @@ fn redraw_containers(
   Ok(())
 }
 
-/// Recheck live geometry immediately before writing. The native resize
+#[cfg(target_os = "windows")]
+fn awaiting_initial_mode(window: &WindowContainer) -> bool {
+  matches!(
+    window.state(),
+    WindowState::Tiling | WindowState::Floating(_)
+  ) && window.prev_state().is_none()
+    && window.active_drag().is_none()
+}
+
+#[cfg(target_os = "windows")]
+fn can_leave_visible(
+  display: &DisplayState,
+  workspace_visible: bool,
+  sync_pin: bool,
+) -> bool {
+  *display == DisplayState::Shown && workspace_visible && !sync_pin
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn passive_redraw_still_allows_workspace_switches_and_pin_changes() {
+  use DisplayState::*;
+  assert!(can_leave_visible(&Shown, true, false));
+  assert!(!can_leave_visible(&Shown, false, false));
+  assert!(!can_leave_visible(&Hidden, true, false));
+  assert!(!can_leave_visible(&Showing, true, false));
+  assert!(!can_leave_visible(&Hiding, false, false));
+  assert!(!can_leave_visible(&Shown, true, true));
+}
+
+/// Recheck live geometry before writing. The native resize
 /// event can still be queued. Explicitly returning a managed fullscreen
 /// window to tiling must remain possible.
 #[cfg(target_os = "windows")]

@@ -283,6 +283,10 @@ impl NativeWindow {
 
   /// Implements [`NativeWindow::focus`].
   pub(crate) fn focus(&self) -> crate::Result<()> {
+    if unsafe { GetForegroundWindow() } == self.hwnd() {
+      return Ok(());
+    }
+
     let input = [INPUT {
       r#type: INPUT_MOUSE,
       Anonymous: INPUT_0 {

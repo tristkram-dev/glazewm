@@ -294,12 +294,53 @@ fn create_window(
   Ok(window_container)
 }
 
+/// Sample again after startup or restore. Windows can change video mode
+/// without delivering a distinct compositor frame to the resize handler.
+#[cfg(target_os = "windows")]
+pub fn current_app_fullscreen(
+  native: &NativeWindow,
+  state: &WmState,
+  config: &UserConfig,
+) -> Option<WindowState> {
+  use wm_platform::NativeWindowWindowsExt;
+  if native.has_window_style(wm_platform::WS_CAPTION)
+    || native.is_minimized().ok()?
+  {
+    return None;
+  }
+  let monitor = state.nearest_monitor(native)?;
+  if !crate::models::app_fullscreen(
+    native,
+    &native.frame().ok()?,
+    &monitor.native_properties().bounds,
+  ) {
+    return None;
+  }
+  Some(app_fullscreen_state(native.is_maximized().ok()?, config))
+}
+
+#[cfg(target_os = "windows")]
+fn app_fullscreen_state(
+  maximized: bool,
+  config: &UserConfig,
+) -> WindowState {
+  WindowState::Fullscreen(wm_common::FullscreenStateConfig {
+    maximized,
+    ..config
+      .value
+      .window_behavior
+      .state_defaults
+      .fullscreen
+      .clone()
+  })
+}
+
 /// Gets the initial state for a window based on its native state.
 ///
 /// Ordinary maximized desktop windows still follow the tiling policy.
 fn window_state_to_create(
-  #[cfg_attr(not(target_os="windows"),allow(unused_variables))]
-  native:&NativeWindow,
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  native: &NativeWindow,
   native_properties: &NativeWindowProperties,
   nearest_monitor: &Monitor,
   config: &UserConfig,
@@ -314,16 +355,9 @@ fn window_state_to_create(
     &native_properties.frame,
     &nearest_monitor.native_properties().bounds,
   ) {
-    return Ok(WindowState::Fullscreen(
-      wm_common::FullscreenStateConfig {
-        maximized: native_properties.is_maximized,
-        ..config
-          .value
-          .window_behavior
-          .state_defaults
-          .fullscreen
-          .clone()
-      },
+    return Ok(app_fullscreen_state(
+      native_properties.is_maximized,
+      config,
     ));
   }
 

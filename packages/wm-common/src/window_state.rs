@@ -19,6 +19,15 @@ pub enum WindowState {
 
 impl WindowState {
   #[must_use]
+  pub fn shown_on_top(&self) -> bool {
+    match self {
+      Self::Floating(config) => config.shown_on_top,
+      Self::Fullscreen(config) => config.shown_on_top,
+      Self::Minimized | Self::Tiling => false,
+    }
+  }
+
+  #[must_use]
   pub fn default_from_config(config: &ParsedConfig) -> Self {
     match config.window_behavior.initial_state {
       InitialWindowState::Tiling => Self::Tiling,

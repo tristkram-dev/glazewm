@@ -29,6 +29,11 @@ pub fn update_window_state(
 
   info!("Updating window state: {:?}.", target_state);
 
+  #[cfg(target_os = "windows")]
+  if window.state().shown_on_top() && !target_state.shown_on_top() {
+    state.pending_sync.unpin.insert(window.id());
+  }
+
   match target_state {
     WindowState::Tiling => set_tiling(&window, state, config),
     _ => set_non_tiling(window, target_state, state),

@@ -10,6 +10,10 @@ use crate::{
 #[derive(Debug, Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct PendingSync {
+  // A redraw must undo an explicit pin even for an app-owned screen.
+  #[cfg(target_os = "windows")]
+  pub unpin: std::collections::HashSet<Uuid>,
+
   /// Containers (and their descendants) that have a pending redraw.
   containers_to_redraw: HashMap<Uuid, Container>,
 
@@ -43,6 +47,8 @@ impl PendingSync {
   }
 
   pub fn clear(&mut self) -> &mut Self {
+    #[cfg(target_os = "windows")]
+    self.unpin.clear();
     self.containers_to_redraw.clear();
     self.workspaces_to_reorder.clear();
     self.needs_focus_update = false;
